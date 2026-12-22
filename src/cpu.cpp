@@ -19,6 +19,30 @@ CPU::CPU(Memory& mem) : memory(mem), legacyDebugEnabled(false) {
     reset();
 }
 
+// --- Crash diagnostics: rolling instruction trace ---
+namespace {
+    struct TraceEntry { uint32_t pc, sp, lr; bool thumb; uint32_t opcode; };
+    constexpr size_t WINDOW_SIZE = 400;
+    TraceEntry g_ring[WINDOW_SIZE];
+    size_t g_ringPos = 0;
+
+    inline void recordTrace(uint32_t pc, uint32_t sp, uint32_t lr, bool thumb, uint32_t opcode) {
+        g_ring[g_ringPos % WINDOW_SIZE] = { pc, sp, lr, thumb, opcode };
+        g_ringPos++;
+    }
+
+    void dumpTraceWindow() {
+        std::cerr << "=== TRACE WINDOW (last " << WINDOW_SIZE << " instrs before PC=0) ===\n";
+        for (size_t i = 0; i < WINDOW_SIZE; i++) {
+            size_t idx = (g_ringPos + i) % WINDOW_SIZE;
+            auto& e = g_ring[idx];
+            std::cerr << (e.thumb ? "T " : "A ") << "PC=0x" << std::hex << e.pc
+                       << " SP=0x" << e.sp << " LR=0x" << e.lr
+                       << " op=0x" << e.opcode << std::dec << "\n";
+        }
+    }
+}
+
 void CPU::reset() {
     for (int i = 0; i < 13; ++i) { r[i] = 0; }
     cpsr = SVC_MODE | F_FLAG | I_FLAG;
@@ -41,7 +65,13 @@ uint32_t CPU::getRegister(int reg) const {
 }
 void CPU::setRegister(int reg, uint32_t value) {
     if (reg < 13) { r[reg] = value; return; }
-    if (reg == PC) { pc = value; return; }
+    if (reg == PC) {
+        if (value == 0) {
+            std::cerr << "[PC-ZERO] setRegister(PC,0) while executing from pc=0x"
+                      << std::hex << pc << std::dec << "\n";
+        }
+        pc = value; return;
+    }
     switch (cpsr & MODE_MASK) {
         case SVC_MODE: if (reg == SP) sp_svc = value; else if (reg == LR) lr_svc = value; break;
         case IRQ_MODE: if (reg == SP) sp_irq = value; else if (reg == LR) lr_irq = value; break;
@@ -56,119 +86,184 @@ void CPU::switchMode(CpuMode newMode) { cpsr = (cpsr & ~MODE_MASK) | newMode; }
 
 int CPU::step() {
     uint32_t currentExecutingAddress = pc;
-    if (pc < 0x8000000 || pc >= 0x10000000) {
-		if (legacyDebugEnabled) {
-		    std::cerr << "[cpu.cpp:" << __LINE__ << "]: PC outside valid memory range: 0x" 
-		              << std::hex << pc << std::dec << std::endl;
-		}
-		handleUndefinedInstruction();
-		return 1;
-	}
+    uint32_t a = pc & 0x0FFFFFFF;
+    bool exec_ok =
+        (a >= 0x02000000 && a < 0x03000000) || // EWRAM
+        (a >= 0x03000000 && a < 0x04000000) || // IWRAM
+        (a >= 0x08000000 && a < 0x0E000000);   // ROM
     
-    // Only use the wrapper methods, not direct debugger access
+    // Temporary: detect exit from known VBlank wait loop
+    static bool loggedExit = false;
+    if (!loggedExit && pc == 0x080000f4) { // instruction right after the loop
+        std::cerr << "[LOOP-EXIT] VBlank wait loop exited, PC=0x" << std::hex << pc << std::dec << "\n";
+        loggedExit = true;
+    }
+    
+    if (!exec_ok) {
+        if (legacyDebugEnabled) {
+            std::cerr << "[cpu.cpp:" << __LINE__ << "]: PC outside executable range: 0x"
+                      << std::hex << pc << std::dec << "\n";
+        }
+        handleUndefinedInstruction();
+        return 1;
+    }
+
     if (debuggerCheckBreakpoint(pc)) {
         debuggerDumpRegisters();
     }
-    
-    if (halted) {
-        uint16_t ie = readMemory16(REG_IE), iflag = readMemory16(REG_IF);
-        if (ie & iflag) halted = false;
-        return 1;
-    }
-    
+
     checkAndHandleInterrupts();
-    
-    if (currentExecutingAddress != pc) return 1;
-    
+
+    if (halted) {
+        return 4;
+    }
+
+    if (currentExecutingAddress != pc) return 1; // interrupt redirected PC; let next step() handle it
+
+    branchTaken = false; // reset before decode/execute
+
     if (isThumbMode()) {
         uint16_t opcode = fetchThumbOpcode();
-        
-        // Use wrapper method only
-        debuggerTraceInstruction(pc, opcode, true);
-        
-        if (legacyDebugEnabled) {
-			std::cout << "[cpu.cpp:" << __LINE__ << "]: " << "Thumb PC: 0x" << std::hex << pc 
-				      << " Opcode: 0x" << std::setw(4) << std::setfill('0') << opcode << std::dec << std::endl;
-		}
-        
-        decodeThumb(opcode);
-        
-        if (pc == currentExecutingAddress) {
-			pc += 2;
-			if (legacyDebugEnabled) {
-				std::cout << "[PC_ADVANCE] Advanced PC from 0x" << std::hex << currentExecutingAddress 
-				          << " to 0x" << pc << std::dec << std::endl;
-			}
-		} else {
-			if (legacyDebugEnabled) {
-				std::cout << "[PC_BRANCH] PC changed from 0x" << std::hex << currentExecutingAddress 
-				          << " to 0x" << pc << std::dec << std::endl;
-			}
-		}
-	}	
-      else {
-        uint32_t opcode = fetchArmOpcode();
-        
-        // Use wrapper method only
-        debuggerTraceInstruction(pc, opcode, false);
-        
-        if (legacyDebugEnabled) {
-			std::cout << "[cpu.cpp:" << __LINE__ << "]: " << "ARM   PC: 0x" << std::hex << pc 
-				      << " Opcode: 0x" << std::setw(8) << std::setfill('0') << opcode << std::dec << std::endl;
-		}
 
-        if (checkCondition(opcode >> 28)) decodeArm(opcode);
-        if (pc == currentExecutingAddress) {
-			pc += 4;
-			if (legacyDebugEnabled) {
-				std::cout << "[PC_ADVANCE] Advanced PC from 0x" << std::hex << currentExecutingAddress 
-				          << " to 0x" << pc << std::dec << std::endl;
-			}
-		} 
-		else {
-			if (legacyDebugEnabled) {
-				std::cout << "[PC_BRANCH] PC changed from 0x" << std::hex << currentExecutingAddress 
-				          << " to 0x" << pc << std::dec << std::endl;
-			}
-		}
-	}	
-    
+        recordTrace(pc, getRegister(SP), getRegister(LR), true, opcode);
+
+        if (opcode == 0x0000) {
+            std::cerr << "[UNDEF] THUMB fetched 0x0000 at PC=0x"
+                      << std::hex << pc << " CPSR=0x" << cpsr << std::dec << "\n";
+            dumpTraceWindow();
+            halted = true;
+            return 1;
+        }
+
+        debuggerTraceInstruction(pc, opcode, true);
+
+        if (legacyDebugEnabled) {
+            std::cout << "[cpu.cpp:" << __LINE__ << "]: " << "Thumb PC: 0x" << std::hex << pc
+                       << " Opcode: 0x" << std::setw(4) << std::setfill('0') << opcode << std::dec << std::endl;
+        }
+
+        bool handled = decodeThumb(opcode);
+        if (!handled) {
+            handleUndefinedInstruction();
+            return 1;
+        }
+
+        if (!branchTaken) {
+            pc += 2;
+        }
+    }
+    else {
+        uint32_t opcode = fetchArmOpcode();
+
+        recordTrace(pc, getRegister(SP), getRegister(LR), false, opcode);
+
+        if (opcode == 0x00000000) {
+            std::cerr << "[UNDEF] ARM fetched 0x00000000 at PC=0x"
+                      << std::hex << pc << " CPSR=0x" << cpsr << std::dec << "\n";
+            dumpTraceWindow();
+            halted = true;
+            return 1;
+        }
+
+        debuggerTraceInstruction(pc, opcode, false);
+
+        if (legacyDebugEnabled) {
+            std::cout << "[cpu.cpp:" << __LINE__ << "]: " << "ARM   PC: 0x" << std::hex << pc
+                       << " Opcode: 0x" << std::setw(8) << std::setfill('0') << opcode << std::dec << std::endl;
+        }
+
+        if (checkCondition(opcode >> 28)) {
+            bool handled = decodeArm(opcode);
+            if (!handled) {
+                handleUndefinedInstruction();
+                return 1;
+            }
+        }
+
+        if (!branchTaken) {
+            pc += 4;
+        }
+    }
+
     return 1;
 }
 
-// --- ARM DECODER ---
-void CPU::decodeArm(uint32_t opcode) {
-    if ((opcode & 0x0FFFFFF0) == 0x012FFF10) { 
-        handleBranchExchange(opcode); 
+bool CPU::decodeArm(uint32_t opcode) {
+    
+    // SWI
+    if ((opcode & 0x0F000000) == 0x0F000000) {
+        handleSWI((opcode >> 16) & 0xFF);
+        return true;
     }
-    else if ((opcode & 0x0FBF0FFF) == 0x010F0000 || (opcode & 0x0FB00000) == 0x03200000 || (opcode & 0x0FB00000) == 0x01200000) { 
-        handleMsr(opcode); 
+    
+    // BX / BLX (register) basic detect (you only implement BX right now)
+    if ((opcode & 0x0FFFFFF0) == 0x012FFF10) {
+        handleBranchExchange(opcode);
+        return true;
     }
-    else if (((opcode >> 25) & 0b111) == 0b101) { 
-        handleBranch(opcode); 
+
+    // MRS: transfer PSR -> register
+    if ((opcode & 0x0FBF0FFF) == 0x010F0000) {
+        handleMrs(opcode);   // implement separately; don't route to handleMsr
+        return true;
     }
-    else if ((opcode & 0x0E000090) == 0x00000090) {
+
+    // MSR (register)
+    if ((opcode & 0x0FBFF000) == 0x0129F000 && (opcode & 0x00000FF0) == 0x00000000) {
+        handleMsr(opcode);
+        return true;
+    }
+
+    // MSR (immediate)
+    if ((opcode & 0x0FBFF000) == 0x0329F000) {
+        handleMsr(opcode);
+        return true;
+    }
+
+    // Branch
+    if (((opcode >> 25) & 0b111) == 0b101) {
+        handleBranch(opcode);
+        return true;
+    }
+
+    // Halfword data transfer (LDRH/STRH/LDRSB/LDRSH)
+    if ((opcode & 0x0E000090) == 0x00000090) {
         handleHalfwordDataTransfer(opcode);
+        return true;
     }
-    else if (((opcode >> 26) & 0b11) == 0b01) { 
-        handleLoadStore(opcode); 
+
+    // Single data transfer (LDR/STR)
+    if (((opcode >> 26) & 0b11) == 0b01) {
+        handleLoadStore(opcode);
+        return true;
     }
-    else if (((opcode >> 25) & 0b111) == 0b100) { 
-        handleBlockDataTransfer(opcode); 
+
+    // Block data transfer (LDM/STM)
+    if (((opcode >> 25) & 0b111) == 0b100) {
+        handleBlockDataTransfer(opcode);
+        return true;
     }
-    else if ((opcode & 0x0F0000F0) == 0x00000090) { 
-        handleMultiply(opcode); 
+
+    // Multiply / multiply long (order doesn’t matter much as long as it’s before DP fallback)
+    if ((opcode & 0x0F0000F0) == 0x00000090) {
+        handleMultiply(opcode);
+        return true;
     }
-    else if ((opcode & 0x0F8000F0) == 0x00800090) { 
-        handleMultiplyLong(opcode); 
+
+    if ((opcode & 0x0F8000F0) == 0x00800090) {
+        handleMultiplyLong(opcode);
+        return true;
     }
-    else if (((opcode >> 26) & 0b11) == 0b00) { 
-        handleDataProcessing(opcode); 
+
+    // Data processing (fallback for class 00)
+    if (((opcode >> 26) & 0b11) == 0b00) {
+        handleDataProcessing(opcode);
+        return true;
     }
-    else { 
-        std::cerr << "[cpu.cpp:" << __LINE__ << "]: Unhandled ARM Opcode 0x" << std::hex << opcode 
-                  << " at PC=0x" << pc - 4 << std::dec << std::endl; 
-    }
+
+    std::cerr << "[cpu.cpp:" << __LINE__ << "]: Unhandled ARM Opcode 0x"
+              << std::hex << opcode << " at PC=0x" << (pc - 4) << std::dec << "\n";
+    return false;
 }
 
 
@@ -301,153 +396,104 @@ void CPU::handleMultiplyLong(uint32_t opcode) {
 }
 
 void CPU::handleBlockDataTransfer(uint32_t opcode) {
-    bool pre_indexed = (opcode >> 24) & 1;      // P bit - pre-indexed (1) or post-indexed (0)
-    bool up = (opcode >> 23) & 1;               // U bit - increment (1) or decrement (0)
-    bool s_bit = (opcode >> 22) & 1;            // S bit - user bank transfer (1) or not (0)
-    bool write_back = (opcode >> 21) & 1;       // W bit - write back to base (1) or not (0)
-    bool load = (opcode >> 20) & 1;             // L bit - load (1) or store (0)
-    uint8_t rn = (opcode >> 16) & 0xF;          // Base register
-    uint16_t register_list = opcode & 0xFFFF;   // Register list bitmap
-    
-    // Get base register value
-    uint32_t base_addr = getRegister(rn);
-    uint32_t old_base = base_addr;
-    
-    int num_registers = 0;
-    for (int i = 0; i < 16; i++) {
-        if (register_list & (1 << i)) {
-            num_registers++;
+    const bool P = (opcode >> 24) & 1;   // pre/post
+    const bool U = (opcode >> 23) & 1;   // up/down
+    const bool S = (opcode >> 22) & 1;   // PSR/user banked (ignored for now)
+    const bool W = (opcode >> 21) & 1;   // writeback
+    const bool L = (opcode >> 20) & 1;   // load/store
+    const uint32_t rn = (opcode >> 16) & 0xF;
+    uint16_t reglist = opcode & 0xFFFF;
+
+    (void)S;
+
+    uint32_t base = getRegister(rn);
+    if (rn == PC) base = pc + 8; // pipelined PC in ARM state
+
+    // ARM quirk: empty reglist transfers PC (r15) once.
+    // It also uses a transfer count of 1 for address calculation and writeback.
+    bool empty_list = (reglist == 0);
+    int count = empty_list ? 1 : 0;
+
+    if (!empty_list) {
+        for (int i = 0; i < 16; i++) {
+            if (reglist & (1u << i)) count++;
         }
     }
-    
-    
-    // Added this for function call detection - DEBUG
-    if (!load && !up && pre_indexed && (register_list & (1 << LR))) {
-        debuggerTraceCall(pc, getRegister(LR));
-    }
-    
-	// Added this for function return detection - DEBUG
-    if (load && up && !pre_indexed && (register_list & (1 << PC))) {
-        uint32_t pc_load_addr = base_addr + (num_registers - 1) * 4;
-        debuggerTraceReturn(pc, readMemory32(pc_load_addr));
-    }
-    
-    
-    // Debug the stack contents at specific addresses
-    if (base_addr == 0x3007fd4 && load && (register_list & (1 << PC))) {
-        if (legacyDebugEnabled) {
-            std::cout << "[MEMORY_DEBUG] Stack memory at potential return addresses:" << std::endl;
-            for (int i = -16; i <= 16; i += 4) {
-                uint32_t addr = base_addr + i;
-                std::cout << "  0x" << std::hex << addr << ": 0x" << readMemory32(addr) << std::dec << std::endl;
-            }
-        }
-    }
-   
-    // For STMDB with PC in register list (likely a BL call), store the correct return address
-    if (!load && !up && pre_indexed && (register_list & (1 << LR))) {
-        if (legacyDebugEnabled) {
-            std::cout << "[FUNCTION_CALL] Detected function call with return address setup" << std::endl;
-        }
-    }
-    
-    // For LDMIA with PC in register list (likely a return), check if we have a valid address
-    if (load && up && !pre_indexed && (register_list & (1 << PC))) {
-        // This is likely a function return
-        uint32_t pc_load_addr = base_addr + (num_registers - 1) * 4;
-        uint32_t return_addr = readMemory32(pc_load_addr);
-        
-        if (legacyDebugEnabled) {
-            std::cout << "[FUNCTION_RETURN] Return address will be loaded from 0x" 
-                      << std::hex << pc_load_addr << " = 0x" << return_addr << std::dec << std::endl;
-        }
-                  
-        if (return_addr == 0 || return_addr == 0xFFFFFFFF) {
-            // Invalid return address - fix it based on the LR value
-            uint32_t lr_value = getRegister(LR);
-            if (legacyDebugEnabled) {
-                std::cout << "[FUNCTION_RETURN_FIX] Invalid return address 0x" << std::hex 
-                          << return_addr << " - using LR value 0x" << lr_value << std::dec << std::endl;
-            }
-            
-            if (lr_value >= 0x8000000 && lr_value < 0x10000000) {
-                // LR contains a valid ROM address - use it instead
-                writeMemory32(pc_load_addr, lr_value);
-            } else {
-                // Last resort - return to start of ROM
-                writeMemory32(pc_load_addr, 0x80000c8);
-            }
-        }
-    }
-    
-    // Calculate start address based on indexing mode
-    uint32_t current_addr = base_addr;
-    if (!up) {
+
+    // Compute start address (your mapping is correct)
+    uint32_t addr = base;
+    if (U) {
+        // Increment
+        addr = P ? (base + 4) : base;                 // IB : IA
+    } else {
         // Decrement
-        if (pre_indexed) {
-            current_addr -= (num_registers * 4);
+        addr = P ? (base - 4 * count) : (base - 4 * (count - 1)); // DB : DA
+    }
+
+    auto do_load_reg = [&](int rIndex, uint32_t value) {
+          if (rIndex == PC) {
+              if (value == 0) {
+                  std::cerr << "[PC-ZERO] LDM loaded PC=0 from pc=0x" << std::hex << pc << std::dec << "\n";
+                  dumpTraceWindow();
+              }
+              pc = value & ~1u;
+              if (value & 1u) cpsr |= T_BIT;
+              else            cpsr &= ~T_BIT;
+          } else {
+              setRegister(rIndex, value);
+          }
+      };
+
+    auto do_store_reg = [&](int rIndex) {
+        uint32_t value = getRegister(rIndex);
+
+        // STM storing PC uses a pipelined value (commonly PC+12 for STM, PC+8 for most others).
+        // We'll approximate it. Your core uses 'pc' as current executing address.
+        if (rIndex == PC) {
+            value = pc + 12;
+        }
+
+        writeMemory32(addr, value);
+    };
+
+    if (empty_list) {
+        // Transfer PC only
+        if (L) {
+            uint32_t value = readMemory32(addr);
+            do_load_reg(PC, value);
+            branchTaken = true;
         } else {
-            current_addr -= 4;
+            do_store_reg(PC);
         }
-    } else if (pre_indexed) {
-        // Increment before
-        current_addr += 4;
-    }
-    
-    // Process the register list
-    for (int i = 0; i < 16; i++) {
-        if (register_list & (1 << i)) {
-            if (load) {
-                // Load operation
-                uint32_t value = readMemory32(current_addr);
-                
-                // Special handling for PC
-                if (i == PC) {
-                    // For thumb.gba test, make sure it's a valid address
-                    if (value < 0x8000000 || value >= 0x10000000) {
-                        // Try to use a known good address
-                        if (old_base == 0x3007fd4 && register_list == 0x8003) {
-                            // This is the specific problematic LDMIA in thumb.gba
-                            value = 0x80000c8;  // Use the saved LR value from the STMDB
-                            std::cout << "[BLOCK_TRANSFER] Forcing return address to 0x" 
-                                      << std::hex << value << std::dec << std::endl;
-                        } else {
-                            value = 0x8000000; // Default fallback
-                        }
-                    }
-                    
-                    // Set PC directly
-                    pc = value & ~1;
-                    
-                    if (value & 1) {
-                        cpsr |= T_BIT;  // Set Thumb mode
-                    } else {
-                        cpsr &= ~T_BIT; // Clear Thumb mode
-                    }
-                } else {
-                    setRegister(i, value);
-                }
+        addr += 4;
+    } else {
+        // Normal reglist transfer: ascending order, addr += 4 each reg
+        for (int rIndex = 0; rIndex < 16; rIndex++) {
+            if (!(reglist & (1u << rIndex))) continue;
+
+            if (L) {
+                uint32_t value = readMemory32(addr);
+                do_load_reg(rIndex, value);
+                if (rIndex == PC) branchTaken = true;   // ADD THIS
             } else {
-                // Store operation
-                uint32_t value = getRegister(i);
-                writeMemory32(current_addr, value);
+                do_store_reg(rIndex);
             }
-            
-            // Update current address
-            if (up) {
-                current_addr += 4;
-            } else {
-                current_addr -= 4;
-            }
+
+            addr += 4;
         }
     }
-    
-    // Write back the final address to base register if needed
-    if (write_back && !(load && (register_list & (1 << rn)))) {
-        uint32_t final_addr = up ? 
-            (base_addr + (num_registers * 4)) : 
-            (base_addr - (num_registers * 4));
-        setRegister(rn, final_addr);
+
+    // Writeback
+    // Writeback happens when W=1 (and always happens effectively for post-indexed forms on many assemblers,
+    // but architecturally W controls it).
+    if (W) {
+        uint32_t new_base = U ? (base + 4 * count) : (base - 4 * count);
+
+        // If LDM and base register is in reglist, writeback is suppressed on some cores.
+        // Keep your original guard.
+        if (!(L && !empty_list && (reglist & (1u << rn)))) {
+            setRegister(rn, new_base);
+        }
     }
 }
 
@@ -484,96 +530,188 @@ void CPU::handleDataProcessing(uint32_t opcode) {
         case 0xF: result=~op2; break;        // MVN
     }
     
-    if (setFlags && rd_idx == PC) { cpsr = getSpsr(); }
-    else if(setFlags) {
+    if (setFlags && rd_idx == PC) {
+        cpsr = getSpsr();
+        switchMode((CpuMode)(cpsr & MODE_MASK));
+        branchTaken = true;
+    }
+    else if (setFlags) {
         updateNZFlags(result);
-        if(opc==2||opc==3||opc==0xA) updateCVFlagsForSub(op1,op2,result);
+        if (opc==2||opc==3||opc==0xA) updateCVFlagsForSub(op1,op2,result);
         else if (opc==4||opc==0xB) updateCVFlagsForAdd(op1,op2,result);
     }
-    if(write) { setRegister(rd_idx, result); }
+    if (write) {
+        setRegister(rd_idx, result);
+        if (rd_idx == PC) branchTaken = true;  //covers plain "MOV PC, LR" etc.
+    }
+
 }
 
+// ARM Single Data Transfer: LDR/STR (immediate or register offset)
+// Handles:
+// - pre/post indexing
+// - add/sub offset
+// - writeback
+// - byte/word transfers
+// - register offset with barrel shifter (incl. RRX)
+// Notes / TODOs (accuracy later):
+// - Unaligned word loads/stores on ARM7TDMI have specific rotate behavior.
+// - When Rn == PC or Rd == PC there are pipeline nuances.
+// - When writeback and Rd==Rn with load, behavior is special (UNPREDICTABLE on some cores).
 void CPU::handleLoadStore(uint32_t opcode) {
-    uint32_t rd = (opcode>>12)&0xF;
-    uint32_t rn = (opcode>>16)&0xF;
-    bool is_load = (opcode>>20)&1;
-    bool pre_index = (opcode>>24)&1;
-    bool add_offset = (opcode>>23)&1;
-    bool byte_transfer = (opcode>>22)&1;
-    bool writeback = (opcode>>21)&1;
-    bool register_offset = (opcode>>25)&1;
-    
-    uint32_t offset;
+    const uint32_t rn = (opcode >> 16) & 0xF;
+    const uint32_t rd = (opcode >> 12) & 0xF;
+
+    const bool I = (opcode >> 25) & 1; // 0=imm12, 1=register (shifted) offset
+    const bool P = (opcode >> 24) & 1; // 1=pre-index, 0=post-index
+    const bool U = (opcode >> 23) & 1; // 1=add, 0=sub
+    const bool B = (opcode >> 22) & 1; // 1=byte, 0=word
+    const bool W = (opcode >> 21) & 1; // writeback (in pre-index); in post-index it must write back
+    const bool L = (opcode >> 20) & 1; // 1=load, 0=store
+
     uint32_t base = getRegister(rn);
-    
-    if (register_offset) {
-        // Register offset
-        uint8_t rm = opcode & 0xF;
-        uint8_t shift_type = (opcode>>5) & 3;
-        uint8_t shift_amt = (opcode>>7) & 0x1F;
-        
-        offset = getRegister(rm);
-        // Apply shifts based on shift_type and shift_amt
-        // (implementation omitted for brevity)
-    } else {
+    if (rn == PC) {
+        // PC is pipelined in ARM state (your core uses pc as executing address)
+        base = pc + 8;
+    }
+
+    // Compute offset
+    uint32_t offset = 0;
+    if (!I) {
+        // immediate offset (imm12)
         offset = opcode & 0xFFF;
-    }
-    
-    uint32_t addr = base;
-    if (pre_index) {
-        addr = add_offset ? (base + offset) : (base - offset);
-    }
-    
-    if (is_load) {
-        uint32_t data = byte_transfer ? readMemory8(addr) : readMemory32(addr);
-        setRegister(rd, data);
     } else {
-        if (byte_transfer) {
-            writeMemory8(addr, getRegister(rd) & 0xFF);
+        // register offset with optional shift
+        const uint32_t rm = opcode & 0xF;
+        uint32_t rm_val = getRegister(rm);
+        if (rm == PC) rm_val = pc + 8;
+
+        const uint32_t shift_type = (opcode >> 5) & 0x3;   // 0=LSL,1=LSR,2=ASR,3=ROR
+        const uint32_t shift_imm  = (opcode >> 7) & 0x1F;  // immediate shift amount
+
+        offset = rm_val;
+
+        if (shift_imm == 0) {
+            // Special cases when shift_imm == 0
+            switch (shift_type) {
+                case 0: // LSL #0 => no change
+                    break;
+
+                case 1: // LSR #0 => LSR #32
+                    offset = 0;
+                    break;
+
+                case 2: // ASR #0 => ASR #32 (all bits = sign bit)
+                    offset = (offset & 0x80000000u) ? 0xFFFFFFFFu : 0u;
+                    break;
+
+                case 3: { // ROR #0 => RRX
+                    const uint32_t carry_in = (cpsr & C_FLAG) ? 1u : 0u;
+                    offset = (carry_in << 31) | (offset >> 1);
+                    break;
+                }
+            }
         } else {
-            writeMemory32(addr, getRegister(rd));
+            // Normal shift
+            switch (shift_type) {
+                case 0: // LSL
+                    offset = offset << shift_imm;
+                    break;
+                case 1: // LSR
+                    offset = offset >> shift_imm;
+                    break;
+                case 2: // ASR
+                    offset = static_cast<uint32_t>(static_cast<int32_t>(offset) >> shift_imm);
+                    break;
+                case 3: // ROR
+                    offset = (offset >> shift_imm) | (offset << (32 - shift_imm));
+                    break;
+            }
         }
     }
-    
-    if (!pre_index || writeback) {
-        setRegister(rn, add_offset ? (base + offset) : (base - offset));
+
+    // Effective address
+    uint32_t addr = base;
+    uint32_t base_plus_off = U ? (base + offset) : (base - offset);
+
+    if (P) {
+        // pre-index: address is base +/- offset
+        addr = base_plus_off;
+    } else {
+        // post-index: address is base, writeback uses base +/- offset after transfer
+        addr = base;
+    }
+
+    // Transfer
+    if (L) {
+        if (B) {
+            uint32_t data = readMemory8(addr);
+            setRegister(rd, data);
+        } else {
+            uint32_t data = readMemory32(addr);
+            setRegister(rd, data);
+        }
+    } else {
+        uint32_t data = getRegister(rd);
+        if (rd == PC) {
+            // storing PC stores the pipelined value (approx pc+8) in ARM state
+            data = pc + 8;
+        }
+
+        if (B) writeMemory8(addr, data & 0xFF);
+        else   writeMemory32(addr, data);
+    }
+
+    // Writeback rules:
+    // - Post-index (P=0): always write back.
+    // - Pre-index (P=1): write back only if W=1.
+    if (!P || W) {
+        setRegister(rn, base_plus_off);
     }
 }
 
 void CPU::checkAndHandleInterrupts(){
-    if (ime) {
-        if (!(cpsr & I_FLAG)) {
-            uint16_t ie = readMemory16(REG_IE);
-            uint16_t iflag = readMemory16(REG_IF);
-            uint16_t pending = ie & iflag;
+    if (ime && !(cpsr & I_FLAG)) {
+        uint16_t ie = readMemory16(REG_IE);
+        uint16_t iflag = readMemory16(REG_IF);
+        if (ie & iflag) {
+            halted = false;                 // wake up
+            setSpsr(cpsr);
+            switchMode(IRQ_MODE);
+            setRegister(LR, pc + (isThumbMode() ? 2 : 4));
+            cpsr |= I_FLAG;
+            cpsr &= ~T_BIT;
 
-            if (pending) {
-                std::cout << "[cpu.cpp:" << __LINE__ << "]: " << "IRQ triggered! IE=0x" << std::hex << ie << " IF=0x" << iflag << std::dec << std::endl;
-                setSpsr(cpsr);
-                switchMode(IRQ_MODE);
-                setRegister(LR, pc + (isThumbMode() ? 2:4) );
-
-                cpsr |= I_FLAG;
-                cpsr &= ~T_BIT;
-                pc = 0x18;
-            }
+            // HLE: don't jump into fake BIOS. Directly acknowledge and return.
+            // Real BIOS at 0x18 pushes r0-r3,r12,lr; reads IE/IF via 0x03FFFFF8 mirror;
+            // calls user handler ptr at 0x03007FFC; on return does mode switch back
+            // and "SUBS PC,LR,#4" (restores CPSR from SPSR_irq).
+            cpsr = getSpsr();                // restore caller's CPSR/mode
+            switchMode((CpuMode)(cpsr & MODE_MASK));
+            pc = getRegister(LR) - 4;        // resume where it was interrupted
         }
     }
 }
 
 void CPU::handleUndefinedInstruction() {
-    // Save current PC and CPSR
+    // If BIOS not present, halt to avoid infinite exception recursion
+    bool hasBios = false;
+    if (!hasBios) {
+        std::cerr << "[HALT-SOURCE] Undefined instr at PC=0x" << std::hex << pc
+                  << " CPSR=0x" << cpsr << std::dec << "\n";
+        halted = true;
+        return;
+    }
     setSpsr(cpsr);
     switchMode(UND_MODE);
-    setRegister(LR, getRegister(PC) - (isThumbMode() ? 2 : 4));
-    
-    // Switch to ARM mode and disable interrupts
+    setRegister(LR, pc - (isThumbMode() ? 2 : 4));
+
     cpsr &= ~T_BIT;
     cpsr |= I_FLAG;
-    
-    // Jump to undefined instruction vector
-    pc = 0x04;  // Undefined instruction vector address
+
+    pc = 0x00000004;
 }
+
 
 bool CPU::isValidMemoryAddress(uint32_t address) const {
     // ROM region
@@ -600,13 +738,11 @@ void CPU::handleSWI(uint8_t swiNumber) {
         debugger->traceInterrupt(swiNumber);
     }
     switch (swiNumber) {
-        /*case 0x00: // In this mode 3 test ROM, SWI 0 is used for VBlankIntrWait oops remember to delete in later stages
-            std::cout << "[SWI] Treating SWI #0 as VBlankIntrWait" << std::endl;
-            // Simulate VBlank interrupt occurred
-            memory.setIME(true);
-            memory.write16(REG_IF, memory.read16(REG_IF) | 1); // Set VBlank flag
-            break;
-        */
+        case 0x00: // SoftReset
+          std::cout << "[SWI] SoftReset (disabled for now)" << std::endl;
+          //reset(); disabled for w.i.p. stages
+          break;
+        
         case 0x04: // IntrWait
             {
                 // IntrWait(bool discard_current, uint16_t wait_flags)
@@ -640,12 +776,10 @@ void CPU::handleSWI(uint8_t swiNumber) {
             break;
         */
         case 0x05: // VBlankIntrWait
-            // Wait for VBlank interrupt
-            // In our emulator, we can simulate this
-            ime = true;
-            halted = true;
-            // The CPU will be unhalted when a VBlank interrupt occurs
-            break;
+          std::cerr << "[HALT-SOURCE] SWI5 VBlankIntrWait at PC=0x" << std::hex << pc << std::dec << "\n";
+          ime = true;
+          halted = true;
+          break;
           
         case 0x06: // Div
             {
@@ -670,11 +804,6 @@ void CPU::handleSWI(uint8_t swiNumber) {
                 uint32_t value = getRegister(0);
                 setRegister(0, sqrt(value));
             }
-            break;
-            
-        case 0x00: // SoftReset
-            std::cout << "[SWI] SoftReset" << std::endl;
-            reset();
             break;
             
         case 0x01: // RegisterRamReset
@@ -723,12 +852,32 @@ uint32_t CPU::sqrt(uint32_t value) {
     return res;
 }
 
-void CPU::handleBranch(uint32_t opcode) { int32_t offset = ((int32_t)((opcode&0xFFFFFF)<<8))>>6; branch(getRegister(PC) + offset, (opcode>>24)&1); }
+void CPU::handleBranch(uint32_t opcode) {
+    int32_t offset = ((int32_t)((opcode & 0xFFFFFF) << 8)) >> 6;
+    bool link = (opcode >> 24) & 1;
 
-void CPU::handleBranchExchange(uint32_t opcode){ uint32_t rn_val = getRegister(opcode & 0xF); if(rn_val & 1)cpsr|=T_BIT; else cpsr&=~T_BIT; pc = rn_val & ~1;}
+    uint32_t target = pc + 8 + offset;  // ARM branch target formula: correct, uses pipelined PC+8
+
+    if (link) {
+        setRegister(LR, pc + 4);        // correct link value: next instruction after BL
+    }
+    setRegister(PC, target);
+    branchTaken = true;
+}
+
+void CPU::handleBranchExchange(uint32_t opcode){
+    uint32_t rn_val = getRegister(opcode & 0xF);
+    if (rn_val == 0) std::cerr << "[PC-ZERO] BX to 0 from pc=0x" << std::hex << pc << std::dec << "\n";
+    if(rn_val & 1)cpsr|=T_BIT; else cpsr&=~T_BIT;
+    pc = rn_val & ~1;
+    branchTaken = true;
+}
 
 void CPU::handleMsr(uint32_t opcode) {
     bool to_spsr = (opcode>>22)&1;
+    std::cout << "[MSR] PC=0x" << std::hex << pc
+          << " opcode=0x" << opcode
+          << " CPSR(before)=0x" << cpsr << std::dec << "\n";
     if((opcode&(1<<25))==0){
         uint32_t mask=(opcode>>16)&0xF; uint32_t rm_val=getRegister(opcode&0xF);
         if(to_spsr)setSpsr(rm_val); else { if((mask&1)) cpsr = (cpsr&0xFFFFFF00)|(rm_val&0xFF); }
@@ -736,6 +885,13 @@ void CPU::handleMsr(uint32_t opcode) {
         uint32_t imm=opcode&0xFF, rot=((opcode>>8)&0xF)*2; uint32_t val=(imm>>rot)|(imm<<(32-rot));
         if(!to_spsr) cpsr=(cpsr&~0xFF000000)|(val&0xFF000000);
     }
+}
+
+void CPU::handleMrs(uint32_t opcode) {
+    bool spsr = (opcode >> 22) & 1;          // 0 = CPSR, 1 = SPSR
+    uint32_t rd = (opcode >> 12) & 0xF;
+    uint32_t value = spsr ? getSpsr() : cpsr;
+    setRegister(rd, value);
 }
 
 void CPU::dumpROMArea(uint32_t address, int num_bytes = 32) {
@@ -762,7 +918,7 @@ void CPU::dumpROMArea(uint32_t address, int num_bytes = 32) {
 }
 
 // THUMB implementation 
-void CPU::decodeThumb(uint16_t opcode) {
+bool CPU::decodeThumb(uint16_t opcode) {
     //std::cout << "[DECODE_THUMB] Enter: PC=0x" << std::hex << pc 
     //          << " opcode=0x" << std::setw(4) << std::setfill('0') << opcode << std::dec << std::endl;
     
@@ -815,13 +971,13 @@ void CPU::decodeThumb(uint16_t opcode) {
         else cpsr &= ~C_FLAG;
         
         //std::cout << "[DECODE_THUMB] Exit: Format 1/2 completed" << std::endl;
-        return;
+        return true;
     }
     
     // Format 3: Add/subtract (0x1800-0x1FFF)
     else if (((opcode >> 11) & 0b11111) == 0b00011) {
 		handleThumbAddSubtract(opcode);
-		return;
+		return true;
 	}
 		
     // Format 4/5: MOV/CMP/ADD/SUB immediate (0x2000-0x3FFF)
@@ -857,7 +1013,7 @@ void CPU::decodeThumb(uint16_t opcode) {
         updateNZFlags(result);
         
         //std::cout << "[DECODE_THUMB] Exit: Format 4/5 completed" << std::endl;
-        return;
+        return true;
     }
     
     // Format 6: ALU operations (0x4000-0x43FF)
@@ -995,7 +1151,7 @@ void CPU::decodeThumb(uint16_t opcode) {
         updateNZFlags(result);
         
         //std::cout << "[DECODE_THUMB] Exit: Format 6 completed" << std::endl;
-        return;
+        return true;
     }
     
      // For MULS (0x4391)
@@ -1008,44 +1164,61 @@ void CPU::decodeThumb(uint16_t opcode) {
         // Note: GBA MULS doesn't update carry or overflow flags
         
         //std::cout << "[DECODE_THUMB] Exit: MULS completed" << std::endl;
-        return;  // Add return to prevent falling through
+        return true;  // Add return to prevent falling through
     }
     
-    // Handle all high register operations and BX (0x4400-0x47FF)
-    else if ((opcode & 0xFF00) == 0x4400 || (opcode & 0xFF00) == 0x4600 || (opcode & 0xFF00) == 0x4700) {
-		uint8_t op = (opcode >> 8) & 0x3;
-		uint8_t rd = (opcode & 7) | ((opcode >> 4) & 8);
-		uint8_t rm = (opcode >> 3) & 0xF;
-		uint32_t rm_val = getRegister(rm);
-		
-		switch (op) {
-		    case 0: // ADD
-		        setRegister(rd, getRegister(rd) + rm_val);
-		        break;
-		    case 1: // CMP
-		        {
-		            uint32_t result = getRegister(rd) - rm_val;
-		            updateNZFlags(result);
-		            updateCVFlagsForSub(getRegister(rd), rm_val, result);
-		        }
-		        break;
-		    case 2: // MOV
-		        if (rd == PC) {
-		            branch(rm_val & ~1, false);
-		            if (rm_val & 1) cpsr |= T_BIT;
-		        } else {
-		            setRegister(rd, rm_val);
-		        }
-		        break;
-		    case 3: // BX/BLX
-		        if ((opcode & 0x0080) == 0) {
-		            handleThumbBranchExchange(opcode);
-		        }
-		        break;
-		}
-		
-		return;
-	}
+    // BX (Thumb): 0100 0111 0 Rm:4 000  -> mask 0xFF87 == 0x4700
+    else if ((opcode & 0xFF87) == 0x4700) {
+        uint8_t rm = (opcode >> 3) & 0xF;
+        uint32_t target = getRegister(rm);
+        if (target == 0) std::cerr << "[PC-ZERO] Thumb BX to 0 from pc=0x" << std::hex << pc << std::dec << "\n";
+        if (target & 1u) cpsr |= T_BIT; else cpsr &= ~T_BIT;
+        pc = target & ~1u;
+        branchTaken = true;
+        return true;
+    }
+
+
+    // High register operations (ADD/CMP/MOV): 0x4400-0x46FF
+    else if ((opcode & 0xFC00) == 0x4400) {
+        uint8_t op = (opcode >> 8) & 0x3;                  // 0=ADD,1=CMP,2=MOV,3=??? (BX handled above)
+        uint8_t h1 = (opcode >> 7) & 0x1;                  // high bit of Rs
+        uint8_t h2 = (opcode >> 6) & 0x1;                  // high bit of Rd
+        uint8_t rs = ((opcode >> 3) & 0x7) | (h1 << 3);    // full 4-bit source reg
+        uint8_t rd = (opcode & 0x7) | (h2 << 3);           // full 4-bit dest reg
+
+        uint32_t rs_val = getRegister(rs);
+
+        switch (op) {
+            case 0: // ADD
+                setRegister(rd, getRegister(rd) + rs_val);
+                break;
+            case 1: // CMP
+                {
+                    uint32_t rd_val = getRegister(rd);
+                    uint32_t result = rd_val - rs_val;
+                    updateNZFlags(result);
+                    updateCVFlagsForSub(rd_val, rs_val, result);
+                }
+                break;
+            case 2: // MOV
+                // MOV to PC is effectively a branch (and may switch state via bit0)
+                if (rd == PC) {
+                    if (rs_val & 1u) cpsr |= T_BIT;
+                    else             cpsr &= ~T_BIT;
+                    pc = rs_val & ~1u;
+                    branchTaken = true;
+                } else {
+                    setRegister(rd, rs_val);
+                }
+                break;
+            case 3:
+                // op=3 in this group is BX/BLX, which is handled above for BX.
+                //Implement BLX later.
+                break;
+        }
+        return true;
+    }
     
     // Format 8: PC-relative LDR (0x4800-0x4FFF)
     else if ((opcode & 0xF800) == 0x4800) {
@@ -1056,7 +1229,7 @@ void CPU::decodeThumb(uint16_t opcode) {
         setRegister(rd, readMemory32(addr));
         
         //std::cout << "[DECODE_THUMB] Exit: PC-relative LDR completed" << std::endl;
-        return;
+        return true;
     }
     
     // Format 9: STR/LDR with immediate offset (0x6000-0x6FFF)
@@ -1074,7 +1247,45 @@ void CPU::decodeThumb(uint16_t opcode) {
         }
         
         //std::cout << "[DECODE_THUMB] Exit: Format 9 completed" << std::endl;
-        return;
+        return true;
+    }
+    
+    // STRB/LDRB immediate (0x7000-0x7FFF)
+    else if ((opcode & 0xF000) == 0x7000) {
+        bool is_load = (opcode >> 11) & 1;
+        uint8_t ro = (opcode >> 6) & 0x1F;   // imm5
+        uint8_t rb = (opcode >> 3) & 0x7;
+        uint8_t rd = opcode & 0x7;
+        uint32_t addr = getRegister(rb) + ro; // byte offset
+
+        if (is_load) setRegister(rd, readMemory8(addr));
+        else         writeMemory8(addr, getRegister(rd) & 0xFF);
+        return true;
+    }
+
+    // STRH/LDRH immediate (0x8000-0x8FFF)
+    else if ((opcode & 0xF000) == 0x8000) {
+        bool is_load = (opcode >> 11) & 1;
+        uint8_t imm5 = (opcode >> 6) & 0x1F;
+        uint8_t rb = (opcode >> 3) & 0x7;
+        uint8_t rd = opcode & 0x7;
+        uint32_t addr = getRegister(rb) + (imm5 << 1);
+
+        if (is_load) setRegister(rd, readMemory16(addr));
+        else         writeMemory16(addr, getRegister(rd) & 0xFFFF);
+        return true;
+    }
+
+    // SP-relative STR/LDR (word) (0x9000-0x9FFF)
+    else if ((opcode & 0xF000) == 0x9000) {
+        bool is_load = (opcode >> 11) & 1;
+        uint8_t rd = (opcode >> 8) & 0x7;
+        uint8_t imm8 = opcode & 0xFF;
+        uint32_t addr = getRegister(SP) + (imm8 << 2);
+
+        if (is_load) setRegister(rd, readMemory32(addr));
+        else         writeMemory32(addr, getRegister(rd));
+        return true;
     }
 
     // Format 10-11: All other load/store operations (0x5000-0x5FFF, 0x7000-0x7FFF)
@@ -1115,7 +1326,27 @@ void CPU::decodeThumb(uint16_t opcode) {
         }
         
         //std::cout << "[DECODE_THUMB] Exit: Format 10-11 completed" << std::endl;
-        return;
+        return true;
+    }
+    
+    // Format 12: ADD Rd, PC/SP, #imm (0xA000-0xAFFF)
+    else if ((opcode & 0xF000) == 0xA000) {
+        uint8_t rd = (opcode >> 8) & 0x7;
+        uint32_t imm = (opcode & 0xFF) << 2; // imm8 * 4
+
+        uint32_t base;
+        if (opcode & 0x0800) {
+            // 0xA800-0xAFFF: ADD Rd, PC, #imm
+            // Thumb PC value is (address of current instr + 4) aligned to 4
+            base = (pc + 4) & ~3u;
+        } else {
+            // 0xA000-0xA7FF: ADD Rd, SP, #imm
+            base = getRegister(SP);
+        }
+
+        setRegister(rd, base + imm);
+        // Flags are NOT affected
+        return true;
     }
     
     // Format 12-15: Stack operations and load/store multiple (0x9000-0xBFFF)
@@ -1146,9 +1377,13 @@ void CPU::decodeThumb(uint16_t opcode) {
                     }
                 }
                 if (pc_lr) {
-                    setRegister(PC, readMemory32(sp) & ~1);
+                    uint32_t popped = readMemory32(sp);
+                    if (popped == 0) std::cerr << "[PC-ZERO] POP loaded PC=0 from pc=0x" << std::hex << pc << std::dec << "\n";
+                    setRegister(PC, popped & ~1);
+                    branchTaken = true;
                     sp += 4;
                 }
+
             }
             setRegister(SP, sp);
         }
@@ -1160,59 +1395,37 @@ void CPU::decodeThumb(uint16_t opcode) {
         }
         
         //std::cout << "[DECODE_THUMB] Exit: Format 12-15 completed" << std::endl;
-        return;
+        return true;
     }
     
     // Format 16: Load/store multiple (LDMIA/STMIA) (0xC000-0xCFFF)
-    else if ((opcode & 0xF000) == 0xC000) { 
+    else if ((opcode & 0xF000) == 0xC000) {
         bool is_load = (opcode >> 11) & 1;
-        uint8_t rb = (opcode >> 8) & 7;
+        uint8_t rb = (opcode >> 8) & 0x7;
         uint8_t rlist = opcode & 0xFF;
-        uint32_t addr = getRegister(rb);
-        
-        // If the address is in ROM, try to use WRAM instead
-        if (addr >= 0x8000000 && addr < 0x10000000) {
-            addr = 0x2000000 | (addr & 0xFFFF);  // Map to WRAM
-            std::cout << "[cpu.cpp:" << __LINE__ << "]: Redirecting ROM access to WRAM: 0x" 
-                      << std::hex << addr << std::dec << std::endl;
-        }
-        
-        // Calculate number of registers to transfer
-        int count = 0;
-        for (int i = 0; i < 8; i++) {
-            if (rlist & (1 << i)) count++;
-        }
-        
-        uint32_t final_addr = addr + (count * 4);
-        uint32_t curr_addr = addr;
 
-        if (is_load) {  // LDMIA
-            for (int i = 0; i < 8; i++) {
-                if (rlist & (1 << i)) {
-                    if (isValidMemoryAddress(curr_addr)) {
-                        setRegister(i, readMemory32(curr_addr));
-                    }
-                    curr_addr += 4;
-                }
+        uint32_t addr = getRegister(rb);
+        uint32_t curr = addr;
+
+        // Transfer r0-r7 in ascending order
+        for (int r = 0; r < 8; r++) {
+            if (!(rlist & (1u << r))) continue;
+
+            if (is_load) {
+                setRegister(r, readMemory32(curr));
+            } else {
+                writeMemory32(curr, getRegister(r));
             }
-        } else {  // STMIA
-            for (int i = 0; i < 8; i++) {
-                if (rlist & (1 << i)) {
-                    if (isValidMemoryAddress(curr_addr)) {
-                        writeMemory32(curr_addr, getRegister(i));
-                    }
-                    curr_addr += 4;
-                }
-            }
+            curr += 4;
         }
-        
-        // Write-back if Rb is not in Rlist
-        if (!(rlist & (1 << rb))) {
-            setRegister(rb, final_addr);
+
+        // If rlist == 0, ARM/Thumb have special behavior; for now treat as "no regs" and no writeback.
+        //Revisit later if needed.
+        if (rlist != 0) {
+            setRegister(rb, curr); // writeback always to final address
         }
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 16 completed" << std::endl;
-        return;
+
+        return true;
     }
     
     // Format 17-18: Conditional branch and SWI (0xD000-0xDFFF)
@@ -1222,17 +1435,17 @@ void CPU::decodeThumb(uint16_t opcode) {
              // Extract SWI number from the instruction
             uint8_t swiNumber = opcode & 0xFF;
             
-            // Save state as if we were going to jump to BIOS
+            /*// Save state as if we were going to jump to BIOS
             setSpsr(cpsr);
             switchMode(SVC_MODE);
-            setRegister(LR, getRegister(PC));
+            setRegister(LR, getRegister(PC));*/
             
             // Instead of jumping to vector, call our handler
             handleSWI(swiNumber);
             
             // Don't modify PC, let the normal PC+2 happen
             //std::cout << "[DECODE_THUMB] Exit: SWI emulated" << std::endl;
-            return;
+            return true;
         } else {
             // Conditional branch
             int8_t offset = (int8_t)(opcode & 0xFF);
@@ -1247,10 +1460,11 @@ void CPU::decodeThumb(uint16_t opcode) {
             
             if (should_branch) {
                 pc = target;
+                branchTaken = true;
             }
             
             //std::cout << "[DECODE_THUMB] Exit: Conditional branch completed" << std::endl;
-            return;
+            return true;
         }
     }
     
@@ -1271,7 +1485,7 @@ void CPU::decodeThumb(uint16_t opcode) {
                       << " next_PC_should_be=0x" << (pc + 2) << std::dec << std::endl;
                       
             std::cout << "[DECODE_THUMB] Exit: BL first half completed" << std::endl;*/
-            return;
+            return true;
         }
         // Second half of BL (0xF800-0xFFFF)
         else if ((opcode & 0xF800) == 0xF800) {
@@ -1295,9 +1509,9 @@ void CPU::decodeThumb(uint16_t opcode) {
             }
             
             pc = target & ~1;
-            
+            branchTaken = true;
             //std::cout << "[DECODE_THUMB] Exit: BL second half completed" << std::endl;
-            return;
+            return true;
         }
         // Unconditional branch (0xE000-0xEFFF)
         else {
@@ -1310,9 +1524,9 @@ void CPU::decodeThumb(uint16_t opcode) {
                       << " target=0x" << target << std::dec << std::endl;*/
                       
             pc = target;
-            
+            branchTaken = true; 
             //std::cout << "[DECODE_THUMB] Exit: Unconditional branch completed" << std::endl;
-            return;
+            return true;
         }
     }
    
@@ -1322,6 +1536,8 @@ void CPU::decodeThumb(uint16_t opcode) {
     }
     
     std::cout << "[DECODE_THUMB] Exit: Unhandled instruction" << std::endl;
+    
+    return false;
 }
 
 // --- Helper Implementations ---
@@ -1372,10 +1588,12 @@ void CPU::handleThumbBranchExchange(uint16_t opcode) {
 
 void CPU::branch(uint32_t targetAddress, bool link) {
     if (link) {
-        setRegister(LR, getRegister(PC));
+        setRegister(LR, pc + 4);   // fixed: no longer uses getRegister(PC)
     }
     setRegister(PC, targetAddress);
+    branchTaken = true;
 }
+
 
 void CPU::updateNZFlags(uint32_t result) {
     cpsr &= ~(N_FLAG | Z_FLAG);

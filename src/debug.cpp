@@ -11,7 +11,6 @@ void DebugTracer::setTraceLevel(TraceLevel level) {
     traceLevel = level;
 }
 
-
 void DebugTracer::setLogFile(const std::string& filename) {
     if (logFile.is_open()) {
         logFile.close();
@@ -88,8 +87,27 @@ void DebugTracer::traceFlags() {
     log(ss.str());
 }
 
+namespace {
+    inline bool shouldLogMem(uint32_t address, bool isWrite, int size) {
+        (void)size;
+
+        if (!isWrite) return false; // only writes
+
+        if (address == 0x04000000 || address == 0x04000004 || address == 0x04000006) return true; // DISPCNT/DISPSTAT/VCOUNT
+        if (address >= 0x040000B0 && address <= 0x040000DF) return true; // DMA
+        if (address >= 0x04000200 && address <= 0x0400020A) return true; // IE/IF/IME
+
+        if (address >= 0x05000000 && address <  0x05000400) return true; // palette
+        if (address >= 0x06000000 && address <  0x07000000) return true; // VRAM
+
+        return false;
+    }
+}
+
 void DebugTracer::traceMemoryAccess(uint32_t address, uint32_t value, bool isWrite, int size) {
     if (traceLevel < VERBOSE) return;
+    
+    if (!shouldLogMem(address, isWrite, size)) return;
     
     std::stringstream ss;
     ss << "[MEM] " << (isWrite ? "Write" : "Read") << size * 8 << " @ 0x"
@@ -97,6 +115,8 @@ void DebugTracer::traceMemoryAccess(uint32_t address, uint32_t value, bool isWri
        << " = 0x" << std::setw(size * 2) << value;
     
     log(ss.str());
+    
+    
 }
 
 void DebugTracer::traceCall(uint32_t from, uint32_t to) {

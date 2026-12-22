@@ -36,6 +36,14 @@ bool Memory::isValidWriteAddress(uint32_t address) const {
            (address >= 0x07000000 && address < 0x08000000);    // OAM
 }
 
+void Memory::raiseInterrupt(uint16_t mask) {
+    uint32_t off = REG_IF & 0x3FF;
+    uint16_t cur = ioRegisters[off] | (ioRegisters[off + 1] << 8);
+    cur |= mask;
+    ioRegisters[off] = cur & 0xFF;
+    ioRegisters[off + 1] = (cur >> 8) & 0xFF;
+}
+
 uint8_t Memory::read8(uint32_t address) {
     address &= 0x0FFFFFFF;  // Handle mirroring
     
@@ -99,7 +107,7 @@ uint16_t Memory::read16(uint32_t address) {
     }
     // VRAM
     else if (aligned_addr >= 0x06000000 && aligned_addr < 0x06018000) {
-        uint32_t offset = aligned_addr & 0x1FFFF;
+        uint32_t offset = aligned_addr & 0x17FFF;
         return vram[offset] | (vram[offset + 1] << 8);
     }
 
@@ -208,6 +216,12 @@ void Memory::write8(uint32_t address, uint8_t value) {
         return;
     }
     
+    if (address >= 0x03007FE0 && address < 0x03008020) {
+        std::cout << "[TRAMP_WRITE] Write8 @ 0x" << " @ 0x"
+                  << std::hex << address << " = 0x" << value << std::dec << "\n";
+    }
+
+    
     // Prevent writes to ROM region
     if (address >= 0x08000000 && address < 0x0E000000) {
         if (debugger) {
@@ -295,6 +309,19 @@ void Memory::write16(uint32_t address, uint16_t value) {
     
     aligned_address &= 0x0FFFFFFF;  // Handle mirroring
     
+    // TEMP DEBUG: watch writes near the top of IWRAM stack
+    if (aligned_address >= 0x03007F00 && aligned_address <= 0x03008000) {
+        std::cout << "[IWRAM_STACK_WRITE] Write16 @ 0x"
+                  << std::hex << aligned_address
+                  << " = 0x" << (value & 0xFFFF)
+                  << std::dec << "\n";
+    }
+    
+    if (aligned_address >= 0x03007FE0 && aligned_address < 0x03008020) {
+          std::cout << "[TRAMP_WRITE] Write16 @ 0x" << std::hex << aligned_address
+                    << " = 0x" << aligned_address << std::dec << "\n";
+      }
+    
     // Prevent writes to ROM region
     if (aligned_address >= 0x08000000 && aligned_address < 0x0E000000) {
         if (debugEnabled) {  // Only show this message when debugging is enabled
@@ -304,6 +331,13 @@ void Memory::write16(uint32_t address, uint16_t value) {
         return;
     }
     
+    if (aligned_address == 0x04000004) {
+    std::cout << "[PPU] DISPSTAT <= 0x" << std::hex << value << std::dec << "\n";
+    }
+    if (aligned_address == 0x04000006) {
+        std::cout << "[PPU] VCOUNT <= " << value << "\n";
+    }
+        
     // Use public trace methods instead of private log method
     // Special debug for key memory regions
     if (aligned_address >= 0x05000000 && aligned_address < 0x05000400) {
@@ -456,7 +490,7 @@ void Memory::write16(uint32_t address, uint16_t value) {
     }
     else if (aligned_address >= 0x06000000 && aligned_address < 0x07000000) {
         // VRAM
-        uint32_t offset = aligned_address & 0x1FFFF;
+        uint32_t offset = aligned_address & 0x17FFF;
         
         if (debugEnabled) {
             static bool vram_write_detected = false;
@@ -484,141 +518,153 @@ void Memory::write16(uint32_t address, uint16_t value) {
 }
 
 void Memory::write32(uint32_t address, uint32_t value) {
-    // Address masking for mirroring
+    // Mask to 28-bit GBA address space (mirroring)
     address &= 0x0FFFFFFF;
-    
+
     if (!isValidWriteAddress(address)) {
-        // Use traceMemoryAccess instead of log
         if (debugger) {
             debugger->traceMemoryAccess(address, value, true, 4);
         }
         return;
     }
-    
-    // Handle unaligned writes - GBA rotates data
-    uint32_t aligned_address = address & ~3;
+
+    // GBA unaligned 32-bit writes rotate the data (by (addr&3)*8)
+    uint32_t aligned_address = address & ~3u;
     uint32_t rotated_value = value;
-    if (address & 3) {
-        int shift = (address & 3) * 8;
+    if (address & 3u) {
+        int shift = (address & 3u) * 8;
         rotated_value = (value >> shift) | (value << (32 - shift));
-        
-        // Use traceMemoryAccess for debugging
+
         if (debugger) {
             debugger->traceMemoryAccess(address, rotated_value, true, 4);
         }
     }
     
-    // Special case for I/O registers
+    // TEMP DEBUG: watch writes near the top of IWRAM stack
+    if (aligned_address >= 0x03007F00 && aligned_address <= 0x03008000) {
+        std::cout << "[IWRAM_STACK_WRITE] Write32 @ 0x"
+                  << std::hex << aligned_address
+                  << " = 0x" << rotated_value
+                  << std::dec << "\n";
+    }
+    
+    if (aligned_address >= 0x03007FE0 && aligned_address < 0x03008020) {
+        std::cout << "[TRAMP_WRITE] Write32 @ 0x" << std::hex << aligned_address
+                  << " = 0x" << rotated_value << std::dec << "\n";
+    }
+
+    // I/O registers (0x04000000-0x040003FF)
     if (aligned_address >= 0x04000000 && aligned_address < 0x04000400) {
-        // Use traceMemoryAccess for IO register access
         if (debugger) {
             debugger->traceMemoryAccess(aligned_address, rotated_value, true, 4);
         }
-        
-        // Handle special registers
+
+        // Special case: IME (only bit0 used)
         if (aligned_address == REG_IME) {
-            ime = (rotated_value & 1) != 0;
-            
-            // Use existing traceMemoryAccess method
-            if (debugger) {
-                debugger->traceMemoryAccess(REG_IME, rotated_value, true, 4);
-            }
+            ime = (rotated_value & 1u) != 0;
         }
+        // Special case: IF is write-1-to-clear
         else if (aligned_address == REG_IF) {
-            // Interrupt flags - write 1 to clear (GBA hardware behavior)
-            uint16_t if_value = (ioRegisters[REG_IF & 0x3FF] | 
-                               (ioRegisters[(REG_IF & 0x3FF) + 1] << 8));
-            if_value &= ~(rotated_value & 0xFFFF);
-            ioRegisters[REG_IF & 0x3FF] = if_value & 0xFF;
-            ioRegisters[(REG_IF & 0x3FF) + 1] = (if_value >> 8) & 0xFF;
-            
-            // Only write the upper bits normally
-            ioRegisters[(aligned_address & 0x3FF) + 2] = (rotated_value >> 16) & 0xFF;
-            ioRegisters[(aligned_address & 0x3FF) + 3] = (rotated_value >> 24) & 0xFF;
+            uint32_t off = REG_IF & 0x3FF;
+            uint16_t cur = (uint16_t)(ioRegisters[off] | (ioRegisters[off + 1] << 8));
+            cur &= (uint16_t)~(rotated_value & 0xFFFF);
+
+            ioRegisters[off]     = cur & 0xFF;
+            ioRegisters[off + 1] = (cur >> 8) & 0xFF;
+
+            // upper halfword: store normally (bounds-safe)
+            if (off + 2 < ioRegisters.size()) ioRegisters[off + 2] = (rotated_value >> 16) & 0xFF;
+            if (off + 3 < ioRegisters.size()) ioRegisters[off + 3] = (rotated_value >> 24) & 0xFF;
             return;
         }
-        
-        // Write the value to I/O register memory
+
+        // Default I/O write (store all 4 bytes first)
         uint32_t offset = aligned_address & 0x3FF;
-        ioRegisters[offset] = rotated_value & 0xFF;
+        ioRegisters[offset]     = rotated_value & 0xFF;
         ioRegisters[offset + 1] = (rotated_value >> 8) & 0xFF;
-        
-        // Use safer array bounds checking
-        if (offset + 2 < ioRegisters.size()) {
-            ioRegisters[offset + 2] = (rotated_value >> 16) & 0xFF;
+        if (offset + 2 < ioRegisters.size()) ioRegisters[offset + 2] = (rotated_value >> 16) & 0xFF;
+        if (offset + 3 < ioRegisters.size()) ioRegisters[offset + 3] = (rotated_value >> 24) & 0xFF;
+
+        // DMA trigger: if this write overlaps DMAxCNT_H and enable bit is set, execute DMA.
+        // DMA regs are 0x040000B0..0x040000DF, blocks of 12 bytes each, CNT_H at +10.
+        if (aligned_address >= 0x040000B0 && aligned_address <= 0x040000DF) {
+            int dma_id = (aligned_address - 0x040000B0) / 12;
+            int reg_offset = (aligned_address - 0x040000B0) % 12;
+
+            // 32-bit write overlaps byte range [reg_offset, reg_offset+3]
+            // CNT_H halfword starts at offset 10
+            if (reg_offset <= 10 && reg_offset + 3 >= 10) {
+                uint16_t control = read16(0x040000B0 + dma_id * 12 + 10);
+                if (control & 0x8000) {
+                    executeDMA(dma_id);
+                }
+            }
         }
-        if (offset + 3 < ioRegisters.size()) {
-            ioRegisters[offset + 3] = (rotated_value >> 24) & 0xFF;
-        }
+
         return;
     }
-    
+
     // Prevent writes to ROM region
     if (aligned_address >= 0x08000000 && aligned_address < 0x0E000000) {
         if (debugger) {
-            // Use traceMemoryAccess with meaningful data
             debugger->traceMemoryAccess(aligned_address, value, true, 4);
         }
         return;
     }
-    
-    // Handle memory writes by region
+
+    // WRAM on-board (EWRAM) 0x02000000-0x02FFFFFF (mapped size 256KB)
     if (aligned_address >= 0x02000000 && aligned_address < 0x03000000) {
-        // WRAM - write directly 
-        uint32_t offset = aligned_address & 0x3FFFF;
-        wramOnboard[offset] = rotated_value & 0xFF;
-        wramOnboard[offset + 1] = (rotated_value >> 8) & 0xFF;
-        wramOnboard[offset + 2] = (rotated_value >> 16) & 0xFF;
-        wramOnboard[offset + 3] = (rotated_value >> 24) & 0xFF;
+        uint32_t off = aligned_address & 0x3FFFF;
+        wramOnboard[off]     = rotated_value & 0xFF;
+        wramOnboard[off + 1] = (rotated_value >> 8) & 0xFF;
+        wramOnboard[off + 2] = (rotated_value >> 16) & 0xFF;
+        wramOnboard[off + 3] = (rotated_value >> 24) & 0xFF;
+        return;
     }
-    else if (aligned_address >= 0x03000000 && aligned_address < 0x04000000) {
-        // IWRAM
-        uint32_t offset = aligned_address & 0x7FFF;
-        wramOnChip[offset] = rotated_value & 0xFF;
-        wramOnChip[offset + 1] = (rotated_value >> 8) & 0xFF;
-        wramOnChip[offset + 2] = (rotated_value >> 16) & 0xFF;
-        wramOnChip[offset + 3] = (rotated_value >> 24) & 0xFF;
+
+    // WRAM on-chip (IWRAM) 0x03000000-0x03FFFFFF (mapped size 32KB)
+    if (aligned_address >= 0x03000000 && aligned_address < 0x04000000) {
+        uint32_t off = aligned_address & 0x7FFF;
+        wramOnChip[off]     = rotated_value & 0xFF;
+        wramOnChip[off + 1] = (rotated_value >> 8) & 0xFF;
+        wramOnChip[off + 2] = (rotated_value >> 16) & 0xFF;
+        wramOnChip[off + 3] = (rotated_value >> 24) & 0xFF;
+        return;
     }
-    else if (aligned_address >= 0x05000000 && aligned_address < 0x06000000) {
-        // Palette
-        uint32_t offset = aligned_address & 0x3FF;
-        paletteRam[offset] = rotated_value & 0xFF;
-        paletteRam[offset + 1] = (rotated_value >> 8) & 0xFF;
-        paletteRam[offset + 2] = (rotated_value >> 16) & 0xFF;
-        paletteRam[offset + 3] = (rotated_value >> 24) & 0xFF;
+
+    // Palette RAM 0x05000000-0x05FFFFFF (actual size 1KB)
+    if (aligned_address >= 0x05000000 && aligned_address < 0x06000000) {
+        uint32_t off = aligned_address & 0x3FF;
+        paletteRam[off]     = rotated_value & 0xFF;
+        paletteRam[off + 1] = (rotated_value >> 8) & 0xFF;
+        paletteRam[off + 2] = (rotated_value >> 16) & 0xFF;
+        paletteRam[off + 3] = (rotated_value >> 24) & 0xFF;
+        return;
     }
-    else if (aligned_address >= 0x06000000 && aligned_address < 0x07000000) {
-        // VRAM
-        uint32_t offset = aligned_address & 0x1FFFF;
-        vram[offset] = rotated_value & 0xFF;
-        vram[offset + 1] = (rotated_value >> 8) & 0xFF;
-        vram[offset + 2] = (rotated_value >> 16) & 0xFF;
-        vram[offset + 3] = (rotated_value >> 24) & 0xFF;
+
+    // VRAM 0x06000000-0x06FFFFFF (your backing store is 96KB = 0x18000)
+    if (aligned_address >= 0x06000000 && aligned_address < 0x07000000) {
+        uint32_t off = aligned_address & 0x17FFF; // IMPORTANT: match 0x18000 backing store
+        vram[off]     = rotated_value & 0xFF;
+        vram[off + 1] = (rotated_value >> 8) & 0xFF;
+        vram[off + 2] = (rotated_value >> 16) & 0xFF;
+        vram[off + 3] = (rotated_value >> 24) & 0xFF;
+        return;
     }
-    else if (aligned_address >= 0x07000000 && aligned_address < 0x08000000) {
-        // OAM
-        uint32_t offset = aligned_address & 0x3FF;
-        oam[offset] = rotated_value & 0xFF;
-        oam[offset + 1] = (rotated_value >> 8) & 0xFF;
-        oam[offset + 2] = (rotated_value >> 16) & 0xFF;
-        oam[offset + 3] = (rotated_value >> 24) & 0xFF;
+
+    // OAM 0x07000000-0x07FFFFFF (actual size 1KB)
+    if (aligned_address >= 0x07000000 && aligned_address < 0x08000000) {
+        uint32_t off = aligned_address & 0x3FF;
+        oam[off]     = rotated_value & 0xFF;
+        oam[off + 1] = (rotated_value >> 8) & 0xFF;
+        oam[off + 2] = (rotated_value >> 16) & 0xFF;
+        oam[off + 3] = (rotated_value >> 24) & 0xFF;
+        return;
     }
-    //Cartridge SRAM support (if needed) Add later!!!!
-    /*else if (aligned_address >= 0x0E000000 && aligned_address < 0x0E010000) {
-        // Cartridge SRAM/Flash - if implemented
-        if (sram.size() > 0) {
-            uint32_t offset = aligned_address & 0xFFFF;
-            if (offset < sram.size()) {
-                // SRAM is typically 8-bit, so only write lower byte
-                sram[offset] = rotated_value & 0xFF;
-            }
-        }
-    }*/
-    else {
-            if (debugger) {
-                // Use traceMemoryAccess for invalid address
-                debugger->traceMemoryAccess(aligned_address, rotated_value, true, 4);
-            }
+
+    // Everything else: ignore (or trace)
+    if (debugger) {
+        debugger->traceMemoryAccess(aligned_address, rotated_value, true, 4);
     }
 }
 
@@ -648,6 +694,11 @@ void Memory::executeDMA(int dma_id) {
     
     // Destination address masks
     dst_addr &= 0x07FFFFFF;
+    
+    if (debugEnabled) {
+        std::cout << "[DMA] executeDMA(" << dma_id << ") src=0x" << std::hex << src_addr
+                  << " dst=0x" << dst_addr << " ctrl=0x" << control << std::dec << "\n";
+    }
     
     // Perform the transfer
     for (int i = 0; i < count; i++) {

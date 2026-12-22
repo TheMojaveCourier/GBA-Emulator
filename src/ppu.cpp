@@ -17,35 +17,83 @@ PPU::PPU(Memory& mem) : memory(mem), cycle_count(0), current_scanline(0), frame_
     }
 }
 
-void PPU::step(int cycles) {
+/*void PPU::step(int cycles) {
     cycle_count += cycles;
-    
-    // Check if we're ready to render a scanline
-    if (cycle_count >= CYCLES_PER_SCANLINE) {
+
+    while (cycle_count >= CYCLES_PER_SCANLINE) {
         cycle_count -= CYCLES_PER_SCANLINE;
-        
-        // Update VCOUNT register
-        memory.write16(REG_VCOUNT, current_scanline);
-        
-        // If we're in the visible area, render the scanline
-        if (current_scanline < VISIBLE_HEIGHT) {
-            render_scanline();
-        }
-        
-        // Update scanline counter
+
+        // Advance scanline FIRST
         current_scanline++;
         if (current_scanline >= TOTAL_HEIGHT) {
             current_scanline = 0;
             frame_ready_flag = true;
-            
-            // Set VBlank interrupt flag
-            uint16_t if_value = memory.read16(REG_IF);
-            memory.write16(REG_IF, if_value | 0x0001);
-            
-            // Debug dump of key registers on frame boundary
-            if (debug_enabled && frame_count++ % 60 == 0) {
-                dump_registers();
-            }
+            frame_count++;
+        }
+
+        // Update VCOUNT (0..227)
+        memory.write16(REG_VCOUNT, static_cast<uint16_t>(current_scanline));
+
+        // Update DISPSTAT VBlank flag (bit 0)
+        uint16_t dispstat = memory.read16(REG_DISPSTAT);
+
+        if (current_scanline >= VISIBLE_HEIGHT) {
+            // In VBlank (lines 160-227)
+            dispstat |= 0x0001;
+        } else {
+            // Visible (lines 0-159)
+            dispstat &= ~0x0001;
+        }
+
+        memory.write16(REG_DISPSTAT, dispstat);
+
+        // Render visible scanlines (0..159)
+        if (current_scanline < VISIBLE_HEIGHT) {
+            render_scanline();
+        }
+
+        // Fire VBlank interrupt at start of VBlank (line 160)
+        if (current_scanline == VISIBLE_HEIGHT) {
+            memory.raiseInterrupt(0x0001); // VBlank
+        }
+
+        if (debug_enabled && (frame_count % 60 == 0) && current_scanline == 0) {
+            dump_registers();
+        }
+    }
+}*/
+
+void PPU::step(int cycles) {
+    cycle_count += cycles;
+
+    while (cycle_count >= CYCLES_PER_SCANLINE) {
+        cycle_count -= CYCLES_PER_SCANLINE;
+
+        // Update VCOUNT to current scanline
+        memory.write16(REG_VCOUNT, static_cast<uint16_t>(current_scanline));
+
+        // Update DISPSTAT VBlank flag (bit 0)
+        uint16_t dispstat = memory.read16(REG_DISPSTAT);
+        if (current_scanline >= 160) dispstat |= 0x0001;  // VBlank
+        else                         dispstat &= ~0x0001; // not VBlank
+        memory.write16(REG_DISPSTAT, dispstat);
+
+        // Render visible lines
+        if (current_scanline < 160) {
+            render_scanline();
+        }
+
+        // Fire VBlank interrupt at start of VBlank
+        if (current_scanline == 160) {
+            memory.raiseInterrupt(0x0001);
+        }
+
+        // Advance scanline
+        current_scanline++;
+        if (current_scanline >= 228) {
+            current_scanline = 0;
+            frame_ready_flag = true;
+            frame_count++;
         }
     }
 }

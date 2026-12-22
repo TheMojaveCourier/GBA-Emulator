@@ -83,13 +83,15 @@ int main(int argc, char* argv[]) {
             else if (arg == "--debug=full") level = DebugTracer::FULL;
         }
         
-        DebugTracer tracer(cpu, level);
+        DebugTracer tracer(cpu, &memory, level);
+        memory.setDebugger(&tracer); 
         tracer.setConsoleOutput(debuggerConsoleOutput);
     	tracer.setLogFile(debugLogFile);
         cpu.setDebugger(&tracer);
+        ppu.setDebugger(&tracer);
         
         // Set up log file
-        tracer.setLogFile("debug.log");
+        //tracer.setLogFile("debug.log");
         
         // Add breakpoints for key functions/memory points
         tracer.addBreakpoint(0x8000000);  // ROM entry point
@@ -116,11 +118,22 @@ int main(int argc, char* argv[]) {
                 int cycles_ran = cpu.step();
                 ppu.step(cycles_ran);
                 memory.tickTimers(cycles_ran);
+                if (cpu.isHalted()) {
+                    std::cerr << "[MAIN] CPU halted; stopping emulation loop.\n";
+                    return 1;
+                }
             }
             
+            /*
+            while (!ppu.is_frame_ready()) {
+                int cycles_ran = cpu.step();
+                ppu.step(cycles_ran);
+                memory.tickTimers(cycles_ran);
+            }
+
             if (level >= DebugTracer::MINIMAL) {
                 std::cout << "[MAIN] Updating display with new frame" << std::endl;
-            }
+            }*/
             
             display.update(ppu.get_pixel_buffer());
             ppu.frame_rendered();
