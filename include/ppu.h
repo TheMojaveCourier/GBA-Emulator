@@ -56,8 +56,8 @@ private:
     void render_mode0_scanline(uint32_t* scanline_buffer, uint16_t dispcnt);
     void render_mode1_scanline();
     void render_mode2_scanline();
-    void render_mode3_scanline();
-    void render_mode4_scanline();
+    void render_mode3_scanline(uint32_t* scanline_buffer);
+    void render_mode4_scanline(uint32_t* scanline_buffer);
     void render_mode5_scanline();
     
     // Background rendering functions
