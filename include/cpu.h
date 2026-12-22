@@ -64,30 +64,33 @@ private:
     bool branchTaken = false;
     
     // --- Banked Core State ---
-    uint32_t r[13];      // R0-R12, common to all modes
+    uint32_t r[13];      // R0-R12; R8-R12 as seen outside FIQ mode
+    uint32_t fiqHigh[5]; // R8-R12 in FIQ mode
     uint32_t pc;         // R15, program counter
 
-    // Banked Registers R13 (SP) & R14 (LR)
-    uint32_t sp_usr, lr_usr;
-    uint32_t sp_svc, lr_svc;
-    uint32_t sp_irq, lr_irq;
+    // R13 (SP), R14 (LR) and SPSR per bank. USR and SYS share bank 0, which has no SPSR
+    uint32_t bankedSp[6], bankedLr[6], bankedSpsr[6];
 
-    // Program Status Registers
     uint32_t cpsr;        // Current PSR
-    uint32_t spsr_svc;    // Saved PSR for Supervisor
-    uint32_t spsr_irq;    // Saved PSR for IRQ
 
     bool ime;             // Interrupt Master Enable flag
     bool halted;
     Memory& memory;
     
     // --- Private Core Helpers ---
+    static int bankOf(uint32_t mode);
     uint32_t getSpsr() const;
     void setSpsr(uint32_t value);
     void switchMode(CpuMode newMode);
-    void branch(uint32_t targetAddress, bool link);
     bool checkCondition(uint32_t condition) const;
     uint32_t sqrt(uint32_t value);
+
+    // --- Operations shared by ARM and Thumb ---
+    uint32_t loadWord(uint32_t address);
+    uint32_t loadHalf(uint32_t address);
+    uint32_t loadSignedHalf(uint32_t address);
+    void blockTransfer(uint32_t rn, uint32_t list, bool load, bool pre, bool up, bool writeback, bool sBit);
+    void branchExchange(uint32_t target);
     
     // --- Memory Access ---
     uint8_t  readMemory8(uint32_t address);
@@ -113,14 +116,13 @@ private:
     void handleBranchExchange(uint32_t opcode);
     void handleMsr(uint32_t opcode);
     void handleMrs(uint32_t opcode);
-    void dumpROMArea(uint32_t address, int num_bytes);
     void handleSWI(uint8_t swiNumber);
     void handleBlockDataTransfer(uint32_t opcode);
     void handleMultiply(uint32_t opcode);
     void handleMultiplyLong(uint32_t opcode);
-    void handleThumbAddSubtract(uint16_t opcode);
-    void handleThumbBranchExchange(uint16_t opcode);
+    void handleThumbAlu(uint16_t opcode);
     void handleHalfwordDataTransfer(uint32_t opcode);
+    void handleSwap(uint32_t opcode);
     
     // --- Interrupt Handling ---
     void checkAndHandleInterrupts();
@@ -129,8 +131,8 @@ private:
 
     // --- Flag Updates ---
     void updateNZFlags(uint32_t result);
-    void updateCVFlagsForAdd(uint32_t op1, uint32_t op2, uint32_t result);
-    void updateCVFlagsForSub(uint32_t op1, uint32_t op2, uint32_t result);
+    void setCarry(bool carry);
+    uint32_t addSetFlags(uint32_t a, uint32_t b, uint32_t carry);
     
     // --- Debug staff  ---
     DebugTracer* debugger = nullptr;

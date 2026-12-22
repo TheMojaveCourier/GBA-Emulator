@@ -45,42 +45,51 @@ namespace {
 
 void CPU::reset() {
     for (int i = 0; i < 13; ++i) { r[i] = 0; }
+    for (int i = 0; i < 5; ++i) { fiqHigh[i] = 0; }
+    for (int i = 0; i < 6; ++i) { bankedSp[i] = bankedLr[i] = bankedSpsr[i] = 0; }
     cpsr = SVC_MODE | F_FLAG | I_FLAG;
-    sp_usr = 0x03007F00; sp_svc = 0x03007FE0; sp_irq = 0x03007FA0;
-    lr_usr = 0; lr_svc = 0; lr_irq = 0;
-    spsr_svc = 0; spsr_irq = 0;
+    bankedSp[bankOf(USR_MODE)] = 0x03007F00;
+    bankedSp[bankOf(SVC_MODE)] = 0x03007FE0;
+    bankedSp[bankOf(IRQ_MODE)] = 0x03007FA0;
     pc = 0x08000000;
     ime = false; halted = false;
 }
 
-uint32_t CPU::getRegister(int reg) const {
-    if (reg < 13) return r[reg];
-    if (reg == PC) return pc + (isThumbMode() ? 4 : 8);
-    switch (cpsr & MODE_MASK) {
-        case SVC_MODE: if (reg == SP) return sp_svc; else if (reg == LR) return lr_svc; break;
-        case IRQ_MODE: if (reg == SP) return sp_irq; else if (reg == LR) return lr_irq; break;
-        default: if (reg == SP) return sp_usr; else if (reg == LR) return lr_usr; break;
+int CPU::bankOf(uint32_t mode) {
+    switch (mode & MODE_MASK) {
+        case FIQ_MODE: return 1;
+        case IRQ_MODE: return 2;
+        case SVC_MODE: return 3;
+        case ABT_MODE: return 4;
+        case UND_MODE: return 5;
+        default: return 0; // USR, SYS
     }
-    return 0;
+}
+
+uint32_t CPU::getRegister(int reg) const {
+    if (reg == PC) return pc + (isThumbMode() ? 4 : 8);
+    if (reg == SP) return bankedSp[bankOf(cpsr)];
+    if (reg == LR) return bankedLr[bankOf(cpsr)];
+    if (reg >= 8 && (cpsr & MODE_MASK) == FIQ_MODE) return fiqHigh[reg - 8];
+    return r[reg];
 }
 void CPU::setRegister(int reg, uint32_t value) {
-    if (reg < 13) { r[reg] = value; return; }
     if (reg == PC) {
         if (value == 0) {
             std::cerr << "[PC-ZERO] setRegister(PC,0) while executing from pc=0x"
                       << std::hex << pc << std::dec << "\n";
         }
-        pc = value; return;
+        pc = value & (isThumbMode() ? ~1u : ~3u);
+        branchTaken = true;
     }
-    switch (cpsr & MODE_MASK) {
-        case SVC_MODE: if (reg == SP) sp_svc = value; else if (reg == LR) lr_svc = value; break;
-        case IRQ_MODE: if (reg == SP) sp_irq = value; else if (reg == LR) lr_irq = value; break;
-        default: if (reg == SP) sp_usr = value; else if (reg == LR) lr_usr = value; break;
-    }
+    else if (reg == SP) bankedSp[bankOf(cpsr)] = value;
+    else if (reg == LR) bankedLr[bankOf(cpsr)] = value;
+    else if (reg >= 8 && (cpsr & MODE_MASK) == FIQ_MODE) fiqHigh[reg - 8] = value;
+    else r[reg] = value;
 }
-uint32_t CPU::getSpsr() const { switch (cpsr & MODE_MASK) { case SVC_MODE: return spsr_svc; case IRQ_MODE: return spsr_irq; default: return cpsr; } }
+uint32_t CPU::getSpsr() const { return bankOf(cpsr) ? bankedSpsr[bankOf(cpsr)] : cpsr; }
 
-void CPU::setSpsr(uint32_t value) { switch (cpsr & MODE_MASK) { case SVC_MODE: spsr_svc = value; break; case IRQ_MODE: spsr_irq = value; break; default: break; } }
+void CPU::setSpsr(uint32_t value) { if (bankOf(cpsr)) bankedSpsr[bankOf(cpsr)] = value; }
 
 void CPU::switchMode(CpuMode newMode) { cpsr = (cpsr & ~MODE_MASK) | newMode; }
 
@@ -126,14 +135,6 @@ int CPU::step() {
         uint16_t opcode = fetchThumbOpcode();
 
         recordTrace(pc, getRegister(SP), getRegister(LR), true, opcode);
-
-        if (opcode == 0x0000) {
-            std::cerr << "[UNDEF] THUMB fetched 0x0000 at PC=0x"
-                      << std::hex << pc << " CPSR=0x" << cpsr << std::dec << "\n";
-            dumpTraceWindow();
-            halted = true;
-            return 1;
-        }
 
         debuggerTraceInstruction(pc, opcode, true);
 
@@ -208,14 +209,8 @@ bool CPU::decodeArm(uint32_t opcode) {
         return true;
     }
 
-    // MSR (register)
-    if ((opcode & 0x0FBFF000) == 0x0129F000 && (opcode & 0x00000FF0) == 0x00000000) {
-        handleMsr(opcode);
-        return true;
-    }
-
-    // MSR (immediate)
-    if ((opcode & 0x0FBFF000) == 0x0329F000) {
+    // MSR (register or immediate), any field mask
+    if ((opcode & 0x0FB0FFF0) == 0x0120F000 || (opcode & 0x0FB0F000) == 0x0320F000) {
         handleMsr(opcode);
         return true;
     }
@@ -234,6 +229,12 @@ bool CPU::decodeArm(uint32_t opcode) {
 
     if ((opcode & 0x0F8000F0) == 0x00800090) {
         handleMultiplyLong(opcode);
+        return true;
+    }
+
+    // SWP/SWPB, which also sits in the halfword transfer space
+    if ((opcode & 0x0FB00FF0) == 0x01000090) {
+        handleSwap(opcode);
         return true;
     }
 
@@ -267,47 +268,63 @@ bool CPU::decodeArm(uint32_t opcode) {
 }
 
 
-// Function to handle halfword data transfers
+// ARM7TDMI misaligned loads (GBATEK "Memory Data Alignment")
+uint32_t CPU::loadWord(uint32_t address) {
+    const uint32_t value = readMemory32(address);
+    const uint32_t shift = (address & 3) * 8;
+    return shift ? (value >> shift) | (value << (32 - shift)) : value;
+}
+
+uint32_t CPU::loadHalf(uint32_t address) {
+    const uint32_t value = readMemory16(address & ~1u);
+    return (address & 1) ? (value >> 8) | (value << 24) : value;
+}
+
+uint32_t CPU::loadSignedHalf(uint32_t address) {
+    // A misaligned LDRSH sign-extends only the addressed byte
+    if (address & 1) return static_cast<uint32_t>(static_cast<int8_t>(readMemory8(address)));
+    return static_cast<uint32_t>(static_cast<int16_t>(readMemory16(address)));
+}
+
+// LDRH/STRH/LDRSB/LDRSH
 void CPU::handleHalfwordDataTransfer(uint32_t opcode) {
-    bool pre_indexed = (opcode >> 24) & 1;
-    bool up = (opcode >> 23) & 1;
-    bool immediate = (opcode >> 22) & 1;
-    bool writeback = (opcode >> 21) & 1;
-    bool load = (opcode >> 20) & 1;
-    uint8_t rn = (opcode >> 16) & 0xF;  // Base register
-    uint8_t rd = (opcode >> 12) & 0xF;  // Source/destination register
-    
-    uint32_t offset;
-    if (immediate) {
-        // Immediate offset: 4 bits in [11:8] and 4 bits in [3:0]
-        offset = ((opcode >> 4) & 0xF0) | (opcode & 0xF);
-    } else {
-        // Register offset
-        offset = getRegister(opcode & 0xF);
-    }
-    
-    uint32_t address = getRegister(rn);
-    
-    // Apply offset based on addressing mode
-    if (pre_indexed) {
-        address = up ? address + offset : address - offset;
-    }
-    
+    const bool pre = (opcode >> 24) & 1;
+    const bool up = (opcode >> 23) & 1;
+    const bool immediate = (opcode >> 22) & 1;
+    const bool writeback = !pre || ((opcode >> 21) & 1);
+    const bool load = (opcode >> 20) & 1;
+    const uint32_t rn = (opcode >> 16) & 0xF;
+    const uint32_t rd = (opcode >> 12) & 0xF;
+    const uint32_t type = (opcode >> 5) & 0x3; // 1=halfword, 2=signed byte, 3=signed halfword
+
+    const uint32_t offset = immediate ? (((opcode >> 4) & 0xF0) | (opcode & 0xF))
+                                      : getRegister(opcode & 0xF);
+    const uint32_t base = getRegister(rn);
+    const uint32_t indexed = up ? base + offset : base - offset;
+    const uint32_t address = pre ? indexed : base;
+
     if (load) {
-        // LDRH
-        uint16_t value = readMemory16(address);
+        uint32_t value;
+        if (type == 1) value = loadHalf(address);
+        else if (type == 2) value = static_cast<uint32_t>(static_cast<int8_t>(readMemory8(address)));
+        else value = loadSignedHalf(address);
+        // Writeback first: a loaded Rd wins over the updated base
+        if (writeback) setRegister(rn, indexed);
         setRegister(rd, value);
     } else {
-        // STRH
-        writeMemory16(address, getRegister(rd) & 0xFFFF);
+        if (type == 1) writeMemory16(address, (rd == PC ? pc + 12 : getRegister(rd)) & 0xFFFF);
+        if (writeback) setRegister(rn, indexed);
     }
-    
-    // Handle post-indexed addressing and writeback
-    if (!pre_indexed) {
-        setRegister(rn, up ? address + offset : address - offset);
-    } else if (writeback) {
-        setRegister(rn, address);
-    }
+}
+
+void CPU::handleSwap(uint32_t opcode) {
+    const bool byte = (opcode >> 22) & 1;
+    const uint32_t address = getRegister((opcode >> 16) & 0xF);
+    const uint32_t source = getRegister(opcode & 0xF);
+    const uint32_t value = byte ? readMemory8(address) : loadWord(address);
+    if (byte) writeMemory8(address, source & 0xFF);
+    else writeMemory32(address, source);
+    setRegister((opcode >> 12) & 0xF, value);
 }
 
 void CPU::handleMultiply(uint32_t opcode) {
@@ -402,103 +419,52 @@ void CPU::handleMultiplyLong(uint32_t opcode) {
 void CPU::handleBlockDataTransfer(uint32_t opcode) {
     const bool P = (opcode >> 24) & 1;   // pre/post
     const bool U = (opcode >> 23) & 1;   // up/down
-    const bool S = (opcode >> 22) & 1;   // PSR/user banked (ignored for now)
+    const bool S = (opcode >> 22) & 1;   // PSR restore / user bank
     const bool W = (opcode >> 21) & 1;   // writeback
     const bool L = (opcode >> 20) & 1;   // load/store
-    const uint32_t rn = (opcode >> 16) & 0xF;
-    uint16_t reglist = opcode & 0xFFFF;
+    blockTransfer((opcode >> 16) & 0xF, opcode & 0xFFFF, L, P, U, W, S);
+}
 
-    (void)S;
-
-    uint32_t base = getRegister(rn);
-    if (rn == PC) base = pc + 8; // pipelined PC in ARM state
-
-    // ARM quirk: empty reglist transfers PC (r15) once.
-    // It also uses a transfer count of 1 for address calculation and writeback.
-    bool empty_list = (reglist == 0);
-    int count = empty_list ? 1 : 0;
-
-    if (!empty_list) {
-        for (int i = 0; i < 16; i++) {
-            if (reglist & (1u << i)) count++;
-        }
+// LDM/STM, also used by THUMB PUSH/POP/LDMIA/STMIA
+void CPU::blockTransfer(uint32_t rn, uint32_t list, bool load, bool pre, bool up, bool writeback, bool sBit) {
+    uint32_t size = 0;
+    for (int i = 0; i < 16; ++i) size += ((list >> i) & 1) * 4;
+    // An empty list transfers R15 but moves the base by 0x40
+    if (list == 0) {
+        list = 1u << PC;
+        size = 0x40;
     }
 
-    // Compute start address (your mapping is correct)
-    uint32_t addr = base;
-    if (U) {
-        // Increment
-        addr = P ? (base + 4) : base;                 // IB : IA
-    } else {
-        // Decrement
-        addr = P ? (base - 4 * count) : (base - 4 * (count - 1)); // DB : DA
-    }
+    const uint32_t base = getRegister(rn);
+    const uint32_t newBase = up ? base + size : base - size;
+    // The lowest register always goes to the lowest address
+    uint32_t address = up ? base : newBase;
+    if (pre == up) address += 4;
 
-    auto do_load_reg = [&](int rIndex, uint32_t value) {
-          if (rIndex == PC) {
-              if (value == 0) {
-                  std::cerr << "[PC-ZERO] LDM loaded PC=0 from pc=0x" << std::hex << pc << std::dec << "\n";
-                  dumpTraceWindow();
-              }
-              pc = value & ~1u;
-              if (value & 1u) cpsr |= T_BIT;
-              else            cpsr &= ~T_BIT;
-          } else {
-              setRegister(rIndex, value);
-          }
-      };
+    // S bit, unless an LDM loads R15, transfers the user mode registers
+    const uint32_t oldMode = cpsr & MODE_MASK;
+    const bool userBank = sBit && !(load && (list & (1u << PC)));
+    if (userBank) switchMode(SYS_MODE);
 
-    auto do_store_reg = [&](int rIndex) {
-        uint32_t value = getRegister(rIndex);
+    if (load && writeback) setRegister(rn, newBase); // a loaded base overrides this
 
-        // STM storing PC uses a pipelined value (commonly PC+12 for STM, PC+8 for most others).
-        // We'll approximate it. Your core uses 'pc' as current executing address.
-        if (rIndex == PC) {
-            value = pc + 12;
-        }
-
-        writeMemory32(addr, value);
-    };
-
-    if (empty_list) {
-        // Transfer PC only
-        if (L) {
-            uint32_t value = readMemory32(addr);
-            do_load_reg(PC, value);
-            branchTaken = true;
+    bool first = true;
+    for (int i = 0; i < 16; ++i) {
+        if (!(list & (1u << i))) continue;
+        if (load) {
+            const uint32_t value = readMemory32(address);
+            if (i == PC && sBit) cpsr = getSpsr(); // exception return
+            setRegister(i, value);
         } else {
-            do_store_reg(PC);
+            writeMemory32(address, i == PC ? pc + (isThumbMode() ? 6 : 12) : getRegister(i));
+            // STM stores the old base only if it is the first register in the list
+            if (first && writeback) setRegister(rn, newBase);
+            first = false;
         }
-        addr += 4;
-    } else {
-        // Normal reglist transfer: ascending order, addr += 4 each reg
-        for (int rIndex = 0; rIndex < 16; rIndex++) {
-            if (!(reglist & (1u << rIndex))) continue;
-
-            if (L) {
-                uint32_t value = readMemory32(addr);
-                do_load_reg(rIndex, value);
-                if (rIndex == PC) branchTaken = true;   // ADD THIS
-            } else {
-                do_store_reg(rIndex);
-            }
-
-            addr += 4;
-        }
+        address += 4;
     }
 
-    // Writeback
-    // Writeback happens when W=1 (and always happens effectively for post-indexed forms on many assemblers,
-    // but architecturally W controls it).
-    if (W) {
-        uint32_t new_base = U ? (base + 4 * count) : (base - 4 * count);
-
-        // If LDM and base register is in reglist, writeback is suppressed on some cores.
-        // Keep your original guard.
-        if (!(L && !empty_list && (reglist & (1u << rn)))) {
-            setRegister(rn, new_base);
-        }
-    }
+    if (userBank) switchMode(static_cast<CpuMode>(oldMode));
 }
 
 // Operand 2 shifter (GBATEK "ARM Opcodes: Data Processing").
@@ -616,17 +582,7 @@ void CPU::handleDataProcessing(uint32_t opcode) {
 
 }
 
-// ARM Single Data Transfer: LDR/STR (immediate or register offset)
-// Handles:
-// - pre/post indexing
-// - add/sub offset
-// - writeback
-// - byte/word transfers
-// - register offset with barrel shifter (incl. RRX)
-// Notes / TODOs (accuracy later):
-// - Unaligned word loads/stores on ARM7TDMI have specific rotate behavior.
-// - When Rn == PC or Rd == PC there are pipeline nuances.
-// - When writeback and Rd==Rn with load, behavior is special (UNPREDICTABLE on some cores).
+// ARM Single Data Transfer: LDR/STR (immediate or shifted register offset)
 void CPU::handleLoadStore(uint32_t opcode) {
     const uint32_t rn = (opcode >> 16) & 0xF;
     const uint32_t rd = (opcode >> 12) & 0xF;
@@ -635,130 +591,38 @@ void CPU::handleLoadStore(uint32_t opcode) {
     const bool P = (opcode >> 24) & 1; // 1=pre-index, 0=post-index
     const bool U = (opcode >> 23) & 1; // 1=add, 0=sub
     const bool B = (opcode >> 22) & 1; // 1=byte, 0=word
-    const bool W = (opcode >> 21) & 1; // writeback (in pre-index); in post-index it must write back
+    const bool W = (opcode >> 21) & 1; // writeback (post-index always writes back)
     const bool L = (opcode >> 20) & 1; // 1=load, 0=store
 
-    uint32_t base = getRegister(rn);
-    if (rn == PC) {
-        // PC is pipelined in ARM state (your core uses pc as executing address)
-        base = pc + 8;
+    uint32_t offset = opcode & 0xFFF;
+    if (I) {
+        bool carry = (cpsr & C_FLAG) != 0; // used by RRX; flags are not updated
+        offset = barrelShift(getRegister(opcode & 0xF), (opcode >> 5) & 0x3, (opcode >> 7) & 0x1F, true, carry);
     }
 
-    // Compute offset
-    uint32_t offset = 0;
-    if (!I) {
-        // immediate offset (imm12)
-        offset = opcode & 0xFFF;
-    } else {
-        // register offset with optional shift
-        const uint32_t rm = opcode & 0xF;
-        uint32_t rm_val = getRegister(rm);
-        if (rm == PC) rm_val = pc + 8;
+    const uint32_t base = getRegister(rn); // R15 reads as instruction address + 8
+    const uint32_t indexed = U ? base + offset : base - offset;
+    const uint32_t address = P ? indexed : base;
+    const bool writeback = !P || W;
 
-        const uint32_t shift_type = (opcode >> 5) & 0x3;   // 0=LSL,1=LSR,2=ASR,3=ROR
-        const uint32_t shift_imm  = (opcode >> 7) & 0x1F;  // immediate shift amount
-
-        offset = rm_val;
-
-        if (shift_imm == 0) {
-            // Special cases when shift_imm == 0
-            switch (shift_type) {
-                case 0: // LSL #0 => no change
-                    break;
-
-                case 1: // LSR #0 => LSR #32
-                    offset = 0;
-                    break;
-
-                case 2: // ASR #0 => ASR #32 (all bits = sign bit)
-                    offset = (offset & 0x80000000u) ? 0xFFFFFFFFu : 0u;
-                    break;
-
-                case 3: { // ROR #0 => RRX
-                    const uint32_t carry_in = (cpsr & C_FLAG) ? 1u : 0u;
-                    offset = (carry_in << 31) | (offset >> 1);
-                    break;
-                }
-            }
-        } else {
-            // Normal shift
-            switch (shift_type) {
-                case 0: // LSL
-                    offset = offset << shift_imm;
-                    break;
-                case 1: // LSR
-                    offset = offset >> shift_imm;
-                    break;
-                case 2: // ASR
-                    offset = static_cast<uint32_t>(static_cast<int32_t>(offset) >> shift_imm);
-                    break;
-                case 3: // ROR
-                    offset = (offset >> shift_imm) | (offset << (32 - shift_imm));
-                    break;
-            }
-        }
-    }
-
-    // Effective address
-    uint32_t addr = base;
-    uint32_t base_plus_off = U ? (base + offset) : (base - offset);
-
-    if (P) {
-        // pre-index: address is base +/- offset
-        addr = base_plus_off;
-    } else {
-        // post-index: address is base, writeback uses base +/- offset after transfer
-        addr = base;
-    }
-
-    // Transfer
     if (L) {
-        if (B) {
-            uint32_t data = readMemory8(addr);
-            setRegister(rd, data);
-        } else {
-            uint32_t data = readMemory32(addr);
-            setRegister(rd, data);
-        }
+        const uint32_t data = B ? readMemory8(address) : loadWord(address);
+        // Writeback first: a loaded Rd wins over the updated base
+        if (writeback) setRegister(rn, indexed);
+        setRegister(rd, data);
     } else {
-        uint32_t data = getRegister(rd);
-        if (rd == PC) {
-            // storing PC stores the pipelined value (approx pc+8) in ARM state
-            data = pc + 8;
-        }
-
-        if (B) writeMemory8(addr, data & 0xFF);
-        else   writeMemory32(addr, data);
-    }
-
-    // Writeback rules:
-    // - Post-index (P=0): always write back.
-    // - Pre-index (P=1): write back only if W=1.
-    if (!P || W) {
-        setRegister(rn, base_plus_off);
+        // A stored R15 is instruction address + 12
+        const uint32_t data = (rd == PC) ? pc + 12 : getRegister(rd);
+        if (B) writeMemory8(address, data & 0xFF);
+        else   writeMemory32(address, data);
+        if (writeback) setRegister(rn, indexed);
     }
 }
 
 void CPU::checkAndHandleInterrupts(){
-    if (ime && !(cpsr & I_FLAG)) {
-        uint16_t ie = readMemory16(REG_IE);
-        uint16_t iflag = readMemory16(REG_IF);
-        if (ie & iflag) {
-            halted = false;                 // wake up
-            setSpsr(cpsr);
-            switchMode(IRQ_MODE);
-            setRegister(LR, pc + (isThumbMode() ? 2 : 4));
-            cpsr |= I_FLAG;
-            cpsr &= ~T_BIT;
-
-            // HLE: don't jump into fake BIOS. Directly acknowledge and return.
-            // Real BIOS at 0x18 pushes r0-r3,r12,lr; reads IE/IF via 0x03FFFFF8 mirror;
-            // calls user handler ptr at 0x03007FFC; on return does mode switch back
-            // and "SUBS PC,LR,#4" (restores CPSR from SPSR_irq).
-            cpsr = getSpsr();                // restore caller's CPSR/mode
-            switchMode((CpuMode)(cpsr & MODE_MASK));
-            pc = getRegister(LR) - 4;        // resume where it was interrupted
-        }
+    // IRQ exception entry is not implemented yet; a pending interrupt only ends a halt
+    if (ime && !(cpsr & I_FLAG) && (readMemory16(REG_IE) & readMemory16(REG_IF))) {
+        halted = false;
     }
 }
 
@@ -935,24 +799,37 @@ void CPU::handleBranch(uint32_t opcode) {
 }
 
 void CPU::handleBranchExchange(uint32_t opcode){
-    uint32_t rn_val = getRegister(opcode & 0xF);
-    if (rn_val == 0) std::cerr << "[PC-ZERO] BX to 0 from pc=0x" << std::hex << pc << std::dec << "\n";
-    if(rn_val & 1)cpsr|=T_BIT; else cpsr&=~T_BIT;
-    pc = rn_val & ~1;
-    branchTaken = true;
+    branchExchange(getRegister(opcode & 0xF));
+}
+
+// BX: bit 0 of the target selects THUMB state
+void CPU::branchExchange(uint32_t target) {
+    if (target & 1) cpsr |= T_BIT;
+    else cpsr &= ~T_BIT;
+    setRegister(PC, target);
 }
 
 void CPU::handleMsr(uint32_t opcode) {
-    bool to_spsr = (opcode>>22)&1;
-    std::cout << "[MSR] PC=0x" << std::hex << pc
-          << " opcode=0x" << opcode
-          << " CPSR(before)=0x" << cpsr << std::dec << "\n";
-    if((opcode&(1<<25))==0){
-        uint32_t mask=(opcode>>16)&0xF; uint32_t rm_val=getRegister(opcode&0xF);
-        if(to_spsr)setSpsr(rm_val); else { if((mask&1)) cpsr = (cpsr&0xFFFFFF00)|(rm_val&0xFF); }
-    } else { //imm
-        uint32_t imm=opcode&0xFF, rot=((opcode>>8)&0xF)*2; uint32_t val=(imm>>rot)|(imm<<(32-rot));
-        if(!to_spsr) cpsr=(cpsr&~0xFF000000)|(val&0xFF000000);
+    uint32_t value;
+    if (opcode & (1u << 25)) {
+        const uint32_t imm = opcode & 0xFF, rot = ((opcode >> 8) & 0xF) * 2;
+        value = rot ? (imm >> rot) | (imm << (32 - rot)) : imm;
+    } else {
+        value = getRegister(opcode & 0xF);
+    }
+
+    // Field mask bits 16-19 select the control, extension, status and flags bytes
+    uint32_t mask = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (opcode & (1u << (16 + i))) mask |= 0xFFu << (i * 8);
+    }
+
+    if (opcode & (1u << 22)) {
+        setSpsr((getSpsr() & ~mask) | (value & mask));
+    } else {
+        if ((cpsr & MODE_MASK) == USR_MODE) mask &= 0xFF000000;
+        mask &= ~T_BIT; // only BX changes state
+        cpsr = ((cpsr & ~mask) | (value & mask)) | 0x10; // mode bit 4 always reads as 1
     }
 }
 
@@ -963,733 +840,208 @@ void CPU::handleMrs(uint32_t opcode) {
     setRegister(rd, value);
 }
 
-void CPU::dumpROMArea(uint32_t address, int num_bytes = 32) {
-    std::cout << "\n=== ROM DUMP around 0x" << std::hex << address << " ===" << std::dec << std::endl;
-    
-    uint32_t start_addr = address & 0xFFFFFFFE;  // Align to even address
-    for (int i = -16; i < num_bytes; i += 2) {
-        uint32_t addr = start_addr + i;
-        if (addr >= 0x8000000 && addr < 0x10000000) {
-            uint16_t data = readMemory16(addr);
-            std::cout << "0x" << std::hex << std::setw(8) << std::setfill('0') << addr 
-                      << ": 0x" << std::setw(4) << data;
-            
-            // Add instruction interpretation
-            if (addr == address) std::cout << " <-- CURRENT";
-            if ((data & 0xF800) == 0xF000) std::cout << " [BL_FIRST]";
-            if ((data & 0xF800) == 0xF800) std::cout << " [BL_SECOND]";
-            if ((data & 0xF000) == 0xD000) std::cout << " [COND_BRANCH]";
-            
-            std::cout << std::dec << std::endl;
-        }
+// THUMB ALU operations (format 4)
+void CPU::handleThumbAlu(uint16_t opcode) {
+    const uint32_t rd = opcode & 0x7;
+    const uint32_t a = getRegister(rd);
+    const uint32_t b = getRegister((opcode >> 3) & 0x7);
+    const bool c = (cpsr & C_FLAG) != 0;
+
+    auto result = [&](uint32_t value) {
+        updateNZFlags(value);
+        setRegister(rd, value);
+    };
+    auto shift = [&](uint32_t type) {
+        bool carry = c;
+        result(barrelShift(a, type, b & 0xFF, false, carry));
+        setCarry(carry);
+    };
+
+    switch ((opcode >> 6) & 0xF) {
+        case 0x0: result(a & b); break;                          // AND
+        case 0x1: result(a ^ b); break;                          // EOR
+        case 0x2: shift(0); break;                               // LSL
+        case 0x3: shift(1); break;                               // LSR
+        case 0x4: shift(2); break;                               // ASR
+        case 0x5: setRegister(rd, addSetFlags(a, b, c)); break;  // ADC
+        case 0x6: setRegister(rd, addSetFlags(a, ~b, c)); break; // SBC
+        case 0x7: shift(3); break;                               // ROR
+        case 0x8: updateNZFlags(a & b); break;                   // TST
+        case 0x9: setRegister(rd, addSetFlags(0, ~b, 1)); break; // NEG
+        case 0xA: addSetFlags(a, ~b, 1); break;                  // CMP
+        case 0xB: addSetFlags(a, b, 0); break;                   // CMN
+        case 0xC: result(a | b); break;                          // ORR
+        case 0xD: result(a * b); break;                          // MUL
+        case 0xE: result(a & ~b); break;                         // BIC
+        case 0xF: result(~b); break;                             // MVN
     }
-    std::cout << "=== END ROM DUMP ===" << std::endl << std::endl;
 }
 
-// THUMB implementation 
+// THUMB decoder, formats numbered as in GBATEK "THUMB Instruction Set"
 bool CPU::decodeThumb(uint16_t opcode) {
-    //std::cout << "[DECODE_THUMB] Enter: PC=0x" << std::hex << pc 
-    //          << " opcode=0x" << std::setw(4) << std::setfill('0') << opcode << std::dec << std::endl;
-    
-    // Format 1/2: Move shifted register (0x0000-0x07FF)
-    if (((opcode >> 11) & 0b11111) <= 0b00010) {
-        uint8_t opcode_type = (opcode >> 11) & 0x3;  // 00: LSL, 01: LSR, 10: ASR
-        uint8_t offset = (opcode >> 6) & 0x1F;       // 5-bit immediate for shift amount
-        uint8_t rs = (opcode >> 3) & 0x7;            // Source register
-        uint8_t rd = opcode & 0x7;                   // Destination register
-        
-        uint32_t value = getRegister(rs);
-        uint32_t result = 0;
-        bool carry_out = cpsr & C_FLAG;  // Default to current carry flag
-        
-        switch (opcode_type) {
-            case 0: // LSL
-                if (offset == 0) {
-                    result = value;
-                } else {
-                    carry_out = (value >> (32 - offset)) & 1;
-                    result = value << offset;
-                }
-                break;
-            case 1: // LSR
-                if (offset == 0) {  // Special case: LSR #32
-                    carry_out = value >> 31;
-                    result = 0;
-                } else {
-                    carry_out = (value >> (offset - 1)) & 1;
-                    result = value >> offset;
-                }
-                break;
-            case 2: // ASR
-                if (offset == 0) {  // Special case: ASR #32
-                    carry_out = value >> 31;
-                    result = (value & 0x80000000) ? 0xFFFFFFFF : 0;
-                } else {
-                    carry_out = (value >> (offset - 1)) & 1;
-                    // Arithmetic shift maintains sign bit
-                    result = ((int32_t)value) >> offset;
-                }
-                break;
-        }
-        
-        setRegister(rd, result);
-        
-        // Update flags
-        updateNZFlags(result);
-        if (carry_out) cpsr |= C_FLAG;
-        else cpsr &= ~C_FLAG;
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 1/2 completed" << std::endl;
-        return true;
-    }
-    
-    // Format 3: Add/subtract (0x1800-0x1FFF)
-    else if (((opcode >> 11) & 0b11111) == 0b00011) {
-		handleThumbAddSubtract(opcode);
-		return true;
-	}
-		
-    // Format 4/5: MOV/CMP/ADD/SUB immediate (0x2000-0x3FFF)
-    else if (((opcode >> 13) & 0b111) == 0b001) {
-        uint8_t op = (opcode >> 11) & 0x3;
-        uint8_t rd = (opcode >> 8) & 0x7;
-        uint8_t imm8 = opcode & 0xFF;
-        
-        uint32_t rd_val = getRegister(rd);
-        uint32_t result;
-        
-        switch (op) {
-            case 0: // MOV
-                result = imm8;
-                setRegister(rd, result);
-                break;
-            case 1: // CMP
-                result = rd_val - imm8;
-                updateCVFlagsForSub(rd_val, imm8, result);
-                break;
-            case 2: // ADD
-                result = rd_val + imm8;
-                setRegister(rd, result);
-                updateCVFlagsForAdd(rd_val, imm8, result);
-                break;
-            case 3: // SUB
-                result = rd_val - imm8;
-                setRegister(rd, result);
-                updateCVFlagsForSub(rd_val, imm8, result);
-                break;
-        }
-        
-        updateNZFlags(result);
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 4/5 completed" << std::endl;
-        return true;
-    }
-    
-    // Format 6: ALU operations (0x4000-0x43FF)
-    else if ((opcode & 0xFFC0) == 0x4000) {
-        uint8_t op = (opcode >> 6) & 0xF;
-        uint8_t rs = (opcode >> 3) & 0x7;
-        uint8_t rd = opcode & 0x7;
-        
-        uint32_t rd_val = getRegister(rd);
-        uint32_t rs_val = getRegister(rs);
-        uint32_t result = 0;
-        
-        switch (op) {
-            case 0x0: // AND
-                result = rd_val & rs_val;
-                setRegister(rd, result);
-                break;
-            case 0x1: // EOR (XOR)
-                result = rd_val ^ rs_val;
-                setRegister(rd, result);
-                break;
-            case 0x2: // LSL
-                {
-                    uint8_t shift = rs_val & 0xFF;
-                    if (shift == 0) {
-                        result = rd_val;
-                    } else if (shift < 32) {
-                        bool carry_out = (shift > 0) ? (rd_val >> (32 - shift)) & 1 : 0;
-                        result = rd_val << shift;
-                        if (carry_out) cpsr |= C_FLAG; else cpsr &= ~C_FLAG;
-                    } else {
-                        result = 0;
-                        if (shift == 32) cpsr = (cpsr & ~C_FLAG) | ((rd_val & 1) ? C_FLAG : 0);
-                        else cpsr &= ~C_FLAG;
-                    }
-                    setRegister(rd, result);
-                }
-                break;
-            case 0x3: // LSR
-                {
-                    uint8_t shift = rs_val & 0xFF;
-                    if (shift == 0) {
-                        result = rd_val;
-                    } else if (shift < 32) {
-                        bool carry_out = (shift > 0) ? (rd_val >> (shift - 1)) & 1 : 0;
-                        result = rd_val >> shift;
-                        if (carry_out) cpsr |= C_FLAG; else cpsr &= ~C_FLAG;
-                    } else {
-                        result = 0;
-                        if (shift == 32) cpsr = (cpsr & ~C_FLAG) | ((rd_val >> 31) ? C_FLAG : 0);
-                        else cpsr &= ~C_FLAG;
-                    }
-                    setRegister(rd, result);
-                }
-                break;
-            case 0x4: // ASR
-                {
-                    uint8_t shift = rs_val & 0xFF;
-                    if (shift == 0) {
-                        result = rd_val;
-                    } else if (shift < 32) {
-                        bool carry_out = (shift > 0) ? (rd_val >> (shift - 1)) & 1 : 0;
-                        result = (int32_t)rd_val >> shift;
-                        if (carry_out) cpsr |= C_FLAG; else cpsr &= ~C_FLAG;
-                    } else {
-                        result = (rd_val & 0x80000000) ? 0xFFFFFFFF : 0;
-                        cpsr = (cpsr & ~C_FLAG) | ((rd_val >> 31) ? C_FLAG : 0);
-                    }
-                    setRegister(rd, result);
-                }
-                break;
-            case 0x5: // ADC
-                {
-                    bool carry = (cpsr & C_FLAG) ? 1 : 0;
-                    result = rd_val + rs_val + carry;
-                    setRegister(rd, result);
-                    updateCVFlagsForAdd(rd_val, rs_val + carry, result);
-                }
-                break;
-            case 0x6: // SBC
-                {
-                    bool carry = (cpsr & C_FLAG) ? 1 : 0;
-                    result = rd_val - rs_val - (!carry);
-                    setRegister(rd, result);
-                    updateCVFlagsForSub(rd_val, rs_val + (!carry), result);
-                }
-                break;
-            case 0x7: // ROR
-                {
-                    uint8_t shift = rs_val & 0x1F;
-                    if (shift == 0) {
-                        result = rd_val;
-                    } else {
-                        result = (rd_val >> shift) | (rd_val << (32 - shift));
-                        bool carry_out = (result >> 31) & 1;
-                        if (carry_out) cpsr |= C_FLAG; else cpsr &= ~C_FLAG;
-                    }
-                    setRegister(rd, result);
-                }
-                break;
-            case 0x8: // TST
-                result = rd_val & rs_val;
-                break;
-            case 0x9: // NEG
-                result = 0 - rs_val;
-                setRegister(rd, result);
-                updateCVFlagsForSub(0, rs_val, result);
-                break;
-            case 0xA: // CMP
-                result = rd_val - rs_val;
-                updateCVFlagsForSub(rd_val, rs_val, result);
-                break;
-            case 0xB: // CMN
-                result = rd_val + rs_val;
-                updateCVFlagsForAdd(rd_val, rs_val, result);
-                break;
-            case 0xC: // ORR
-                result = rd_val | rs_val;
-                setRegister(rd, result);
-                break;
-            case 0xD: // MUL
-                result = rd_val * rs_val;
-                setRegister(rd, result);
-                break;
-            case 0xE: // BIC
-                result = rd_val & ~rs_val;
-                setRegister(rd, result);
-                break;
-            case 0xF: // MVN
-                result = ~rs_val;
-                setRegister(rd, result);
-                break;
-        }
-        
-        updateNZFlags(result);
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 6 completed" << std::endl;
-        return true;
-    }
-    
-     // For MULS (0x4391)
-    else if ((opcode & 0xFF80) == 0x4380) {  // MULS instruction (0x4340-0x437F)
-        uint8_t rd = opcode & 0x7;
-        uint8_t rm = (opcode >> 3) & 0x7;
-        uint32_t result = getRegister(rd) * getRegister(rm);
-        setRegister(rd, result);
-        updateNZFlags(result);
-        // Note: GBA MULS doesn't update carry or overflow flags
-        
-        //std::cout << "[DECODE_THUMB] Exit: MULS completed" << std::endl;
-        return true;  // Add return to prevent falling through
-    }
-    
-    // BX (Thumb): 0100 0111 0 Rm:4 000  -> mask 0xFF87 == 0x4700
-    else if ((opcode & 0xFF87) == 0x4700) {
-        uint8_t rm = (opcode >> 3) & 0xF;
-        uint32_t target = getRegister(rm);
-        if (target == 0) std::cerr << "[PC-ZERO] Thumb BX to 0 from pc=0x" << std::hex << pc << std::dec << "\n";
-        if (target & 1u) cpsr |= T_BIT; else cpsr &= ~T_BIT;
-        pc = target & ~1u;
-        branchTaken = true;
-        return true;
-    }
+    const uint32_t rd = opcode & 0x7;
+    const uint32_t rs = (opcode >> 3) & 0x7;
+    const uint32_t r8 = (opcode >> 8) & 0x7;  // Rd of the formats with an 8-bit immediate
+    const uint32_t imm8 = opcode & 0xFF;
+    const uint32_t imm5 = (opcode >> 6) & 0x1F;
+    const bool load = (opcode & 0x0800) != 0;
 
-
-    // High register operations (ADD/CMP/MOV): 0x4400-0x46FF
-    else if ((opcode & 0xFC00) == 0x4400) {
-        uint8_t op = (opcode >> 8) & 0x3;                  // 0=ADD,1=CMP,2=MOV,3=??? (BX handled above)
-        uint8_t h1 = (opcode >> 7) & 0x1;                  // high bit of Rs
-        uint8_t h2 = (opcode >> 6) & 0x1;                  // high bit of Rd
-        uint8_t rs = ((opcode >> 3) & 0x7) | (h1 << 3);    // full 4-bit source reg
-        uint8_t rd = (opcode & 0x7) | (h2 << 3);           // full 4-bit dest reg
-
-        uint32_t rs_val = getRegister(rs);
-
-        switch (op) {
-            case 0: // ADD
-                setRegister(rd, getRegister(rd) + rs_val);
-                break;
-            case 1: // CMP
-                {
-                    uint32_t rd_val = getRegister(rd);
-                    uint32_t result = rd_val - rs_val;
-                    updateNZFlags(result);
-                    updateCVFlagsForSub(rd_val, rs_val, result);
-                }
-                break;
-            case 2: // MOV
-                // MOV to PC is effectively a branch (and may switch state via bit0)
-                if (rd == PC) {
-                    if (rs_val & 1u) cpsr |= T_BIT;
-                    else             cpsr &= ~T_BIT;
-                    pc = rs_val & ~1u;
-                    branchTaken = true;
-                } else {
-                    setRegister(rd, rs_val);
-                }
-                break;
-            case 3:
-                // op=3 in this group is BX/BLX, which is handled above for BX.
-                //Implement BLX later.
-                break;
-        }
-        return true;
-    }
-    
-    // Format 8: PC-relative LDR (0x4800-0x4FFF)
-    else if ((opcode & 0xF800) == 0x4800) {
-        uint8_t rd = (opcode >> 8) & 0x7;
-        uint16_t imm8 = opcode & 0xFF;
-        uint32_t addr = ((pc + 4) & ~2) + (imm8 << 2);  // PC is aligned to 4 bytes
-        
-        setRegister(rd, readMemory32(addr));
-        
-        //std::cout << "[DECODE_THUMB] Exit: PC-relative LDR completed" << std::endl;
-        return true;
-    }
-    
-    // Format 9: STR/LDR with immediate offset (0x6000-0x6FFF)
-    else if ((opcode & 0xF000) == 0x6000) {
-        uint8_t rd = opcode & 0x7;                    // destination register
-        uint8_t rb = (opcode >> 3) & 0x7;            // base register
-        uint32_t offset = (opcode >> 6) & 0x1F;      // 5-bit immediate offset
-        bool is_load = (opcode >> 11) & 1;           // 1 for LDR, 0 for STR
-        uint32_t addr = getRegister(rb) + (offset << 2); // offset is multiplied by 4
-
-        if (is_load) {
-            setRegister(rd, readMemory32(addr));
-        } else {
-            writeMemory32(addr, getRegister(rd));
-        }
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 9 completed" << std::endl;
-        return true;
-    }
-    
-    // STRB/LDRB immediate (0x7000-0x7FFF)
-    else if ((opcode & 0xF000) == 0x7000) {
-        bool is_load = (opcode >> 11) & 1;
-        uint8_t ro = (opcode >> 6) & 0x1F;   // imm5
-        uint8_t rb = (opcode >> 3) & 0x7;
-        uint8_t rd = opcode & 0x7;
-        uint32_t addr = getRegister(rb) + ro; // byte offset
-
-        if (is_load) setRegister(rd, readMemory8(addr));
-        else         writeMemory8(addr, getRegister(rd) & 0xFF);
-        return true;
-    }
-
-    // STRH/LDRH immediate (0x8000-0x8FFF)
-    else if ((opcode & 0xF000) == 0x8000) {
-        bool is_load = (opcode >> 11) & 1;
-        uint8_t imm5 = (opcode >> 6) & 0x1F;
-        uint8_t rb = (opcode >> 3) & 0x7;
-        uint8_t rd = opcode & 0x7;
-        uint32_t addr = getRegister(rb) + (imm5 << 1);
-
-        if (is_load) setRegister(rd, readMemory16(addr));
-        else         writeMemory16(addr, getRegister(rd) & 0xFFFF);
-        return true;
-    }
-
-    // SP-relative STR/LDR (word) (0x9000-0x9FFF)
-    else if ((opcode & 0xF000) == 0x9000) {
-        bool is_load = (opcode >> 11) & 1;
-        uint8_t rd = (opcode >> 8) & 0x7;
-        uint8_t imm8 = opcode & 0xFF;
-        uint32_t addr = getRegister(SP) + (imm8 << 2);
-
-        if (is_load) setRegister(rd, readMemory32(addr));
-        else         writeMemory32(addr, getRegister(rd));
-        return true;
-    }
-
-    // Format 10-11: All other load/store operations (0x5000-0x5FFF, 0x7000-0x7FFF)
-    else if ((opcode & 0xE000) == 0x5000) {
-        uint8_t rd = opcode & 0x7;
-        uint8_t rb = (opcode >> 3) & 0x7;
-        uint32_t addr;
-        
-        if ((opcode & 0xF200) == 0x5000) {
-            // Register offset
-            uint8_t ro = (opcode >> 6) & 0x7;
-            addr = getRegister(rb) + getRegister(ro);
-        } else if ((opcode & 0xF000) == 0x8000) {
-            // Immediate offset for H transfer
-            addr = getRegister(rb) + (((opcode >> 6) & 0x1F) << 1);
-        } else {
-            // Immediate offset
-            addr = getRegister(rb) + (((opcode >> 6) & 0x1F) << 2);
-        }
-        
-        bool is_load = (opcode >> 11) & 1;
-        uint8_t op = (opcode >> 10) & 3;
-        
-        if (is_load) {
-            switch (op) {
-                case 0: setRegister(rd, readMemory32(addr)); break;
-                case 1: setRegister(rd, (int32_t)(int8_t)readMemory8(addr)); break;
-                case 2: setRegister(rd, readMemory8(addr)); break;
-                case 3: setRegister(rd, readMemory16(addr)); break;
+    switch (opcode >> 13) {
+        case 0b000:
+            if ((opcode & 0x1800) == 0x1800) { // 2: add/subtract
+                const uint32_t field = (opcode >> 6) & 0x7;
+                const uint32_t value = (opcode & 0x0400) ? field : getRegister(field);
+                setRegister(rd, (opcode & 0x0200) ? addSetFlags(getRegister(rs), ~value, 1)
+                                                  : addSetFlags(getRegister(rs), value, 0));
+            } else { // 1: move shifted register
+                bool carry = (cpsr & C_FLAG) != 0;
+                const uint32_t value = barrelShift(getRegister(rs), (opcode >> 11) & 0x3, imm5, true, carry);
+                setCarry(carry);
+                updateNZFlags(value);
+                setRegister(rd, value);
             }
-        } else {
-            switch (op) {
-                case 0: writeMemory32(addr, getRegister(rd)); break;
-                case 1: writeMemory16(addr, getRegister(rd)); break;
-                case 2: writeMemory8(addr, getRegister(rd)); break;
-                case 3: writeMemory16(addr, getRegister(rd)); break;
+            return true;
+
+        case 0b001: // 3: move/compare/add/subtract immediate
+            switch ((opcode >> 11) & 0x3) {
+                case 0: setRegister(r8, imm8); updateNZFlags(imm8); break;              // MOV
+                case 1: addSetFlags(getRegister(r8), ~imm8, 1); break;                  // CMP
+                case 2: setRegister(r8, addSetFlags(getRegister(r8), imm8, 0)); break;  // ADD
+                case 3: setRegister(r8, addSetFlags(getRegister(r8), ~imm8, 1)); break; // SUB
             }
-        }
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 10-11 completed" << std::endl;
-        return true;
-    }
-    
-    // Format 12: ADD Rd, PC/SP, #imm (0xA000-0xAFFF)
-    else if ((opcode & 0xF000) == 0xA000) {
-        uint8_t rd = (opcode >> 8) & 0x7;
-        uint32_t imm = (opcode & 0xFF) << 2; // imm8 * 4
+            return true;
 
-        uint32_t base;
-        if (opcode & 0x0800) {
-            // 0xA800-0xAFFF: ADD Rd, PC, #imm
-            // Thumb PC value is (address of current instr + 4) aligned to 4
-            base = (pc + 4) & ~3u;
-        } else {
-            // 0xA000-0xA7FF: ADD Rd, SP, #imm
-            base = getRegister(SP);
+        case 0b010:
+            if ((opcode & 0x1C00) == 0x0000) { // 4: ALU operations
+                handleThumbAlu(opcode);
+            } else if ((opcode & 0x1C00) == 0x0400) { // 5: hi register operations/BX
+                const uint32_t hd = rd | ((opcode >> 4) & 0x8);
+                const uint32_t value = getRegister((opcode >> 3) & 0xF);
+                switch ((opcode >> 8) & 0x3) {
+                    case 0: setRegister(hd, getRegister(hd) + value); break; // ADD
+                    case 1: addSetFlags(getRegister(hd), ~value, 1); break;  // CMP
+                    case 2: setRegister(hd, value); break;                   // MOV
+                    case 3: branchExchange(value); break;                    // BX
+                }
+            } else if ((opcode & 0x1800) == 0x0800) { // 6: load PC-relative
+                setRegister(r8, readMemory32((getRegister(PC) & ~2u) + imm8 * 4));
+            } else { // 7/8: load/store with register offset
+                const uint32_t address = getRegister(rs) + getRegister((opcode >> 6) & 0x7);
+                switch ((opcode >> 9) & 0x7) {
+                    case 0: writeMemory32(address, getRegister(rd)); break;          // STR
+                    case 1: writeMemory16(address, getRegister(rd) & 0xFFFF); break; // STRH
+                    case 2: writeMemory8(address, getRegister(rd) & 0xFF); break;    // STRB
+                    case 3: setRegister(rd, static_cast<int8_t>(readMemory8(address))); break; // LDSB
+                    case 4: setRegister(rd, loadWord(address)); break;               // LDR
+                    case 5: setRegister(rd, loadHalf(address)); break;               // LDRH
+                    case 6: setRegister(rd, readMemory8(address)); break;            // LDRB
+                    case 7: setRegister(rd, loadSignedHalf(address)); break;         // LDSH
+                }
+            }
+            return true;
+
+        case 0b011: { // 9: load/store with immediate offset
+            const bool byte = (opcode & 0x1000) != 0;
+            const uint32_t address = getRegister(rs) + imm5 * (byte ? 1 : 4);
+            if (load) setRegister(rd, byte ? readMemory8(address) : loadWord(address));
+            else if (byte) writeMemory8(address, getRegister(rd) & 0xFF);
+            else writeMemory32(address, getRegister(rd));
+            return true;
         }
 
-        setRegister(rd, base + imm);
-        // Flags are NOT affected
-        return true;
-    }
-    
-    // Format 12-15: Stack operations and load/store multiple (0x9000-0xBFFF)
-    else if ((opcode & 0xE000) == 0xB000) {
-        if ((opcode & 0xF600) == 0xB400) {
-            // PUSH/POP
-            bool is_pop = (opcode >> 11) & 1;
-            bool pc_lr = (opcode >> 8) & 1;
-            uint8_t rlist = opcode & 0xFF;
-            uint32_t sp = getRegister(SP);
-            
-            if (!is_pop) {
-                if (pc_lr) {
-                    sp -= 4;
-                    writeMemory32(sp, getRegister(LR));
-                }
-                for (int i = 7; i >= 0; --i) {
-                    if (rlist & (1 << i)) {
-                        sp -= 4;
-                        writeMemory32(sp, getRegister(i));
-                    }
-                }
+        case 0b100:
+            if ((opcode & 0x1000) == 0) { // 10: load/store halfword
+                const uint32_t address = getRegister(rs) + imm5 * 2;
+                if (load) setRegister(rd, loadHalf(address));
+                else writeMemory16(address, getRegister(rd) & 0xFFFF);
+            } else { // 11: load/store SP-relative
+                const uint32_t address = getRegister(SP) + imm8 * 4;
+                if (load) setRegister(r8, loadWord(address));
+                else writeMemory32(address, getRegister(r8));
+            }
+            return true;
+
+        case 0b101:
+            if ((opcode & 0x1000) == 0) { // 12: get address relative to PC or SP
+                const uint32_t base = load ? getRegister(SP) : getRegister(PC) & ~2u;
+                setRegister(r8, base + imm8 * 4);
+            } else if ((opcode & 0x0F00) == 0x0000) { // 13: add offset to SP
+                const uint32_t offset = (opcode & 0x7F) * 4;
+                setRegister(SP, (opcode & 0x80) ? getRegister(SP) - offset : getRegister(SP) + offset);
+            } else if ((opcode & 0x0600) == 0x0400) { // 14: PUSH/POP (STMDB SP!/LDMIA SP!)
+                const uint32_t extra = (opcode & 0x0100) ? 1u << (load ? PC : LR) : 0;
+                blockTransfer(SP, imm8 | extra, load, !load, load, true, false);
             } else {
-                for (int i = 0; i < 8; i++) {
-                    if (rlist & (1 << i)) {
-                        setRegister(i, readMemory32(sp));
-                        sp += 4;
-                    }
+                return false;
+            }
+            return true;
+
+        case 0b110: {
+            if ((opcode & 0x1000) == 0) { // 15: multiple load/store (LDMIA/STMIA)
+                blockTransfer(r8, imm8, load, false, true, true, false);
+                return true;
+            }
+            const uint32_t cond = (opcode >> 8) & 0xF;
+            if (cond == 0xE) return false;
+            if (cond == 0xF) handleSWI(imm8); // 17: SWI
+            else if (checkCondition(cond)) {  // 16: conditional branch
+                setRegister(PC, getRegister(PC) + static_cast<int8_t>(imm8) * 2);
+            }
+            return true;
+        }
+
+        default: {
+            const uint32_t imm11 = opcode & 0x7FF;
+            const int32_t offset = static_cast<int32_t>(imm11 << 21) >> 21;
+            switch ((opcode >> 11) & 0x3) {
+                case 0: // 18: unconditional branch
+                    setRegister(PC, getRegister(PC) + offset * 2);
+                    return true;
+                case 2: // 19: BL, first half
+                    setRegister(LR, getRegister(PC) + (static_cast<uint32_t>(offset) << 12));
+                    return true;
+                case 3: { // 19: BL, second half
+                    const uint32_t target = getRegister(LR) + imm11 * 2;
+                    setRegister(LR, (pc + 2) | 1);
+                    setRegister(PC, target);
+                    return true;
                 }
-                if (pc_lr) {
-                    uint32_t popped = readMemory32(sp);
-                    if (popped == 0) std::cerr << "[PC-ZERO] POP loaded PC=0 from pc=0x" << std::hex << pc << std::dec << "\n";
-                    setRegister(PC, popped & ~1);
-                    branchTaken = true;
-                    sp += 4;
-                }
-
+                default: // the BLX suffix is ARMv5
+                    return false;
             }
-            setRegister(SP, sp);
-        }
-        else if ((opcode & 0xFF80) == 0xB080) {
-            // ADD/SUB SP
-            uint32_t sp = getRegister(SP);
-            uint32_t imm = (opcode & 0x7F) << 2;
-            setRegister(SP, (opcode & 0x80) ? sp - imm : sp + imm);
-        }
-        
-        //std::cout << "[DECODE_THUMB] Exit: Format 12-15 completed" << std::endl;
-        return true;
-    }
-    
-    // Format 16: Load/store multiple (LDMIA/STMIA) (0xC000-0xCFFF)
-    else if ((opcode & 0xF000) == 0xC000) {
-        bool is_load = (opcode >> 11) & 1;
-        uint8_t rb = (opcode >> 8) & 0x7;
-        uint8_t rlist = opcode & 0xFF;
-
-        uint32_t addr = getRegister(rb);
-        uint32_t curr = addr;
-
-        // Transfer r0-r7 in ascending order
-        for (int r = 0; r < 8; r++) {
-            if (!(rlist & (1u << r))) continue;
-
-            if (is_load) {
-                setRegister(r, readMemory32(curr));
-            } else {
-                writeMemory32(curr, getRegister(r));
-            }
-            curr += 4;
-        }
-
-        // If rlist == 0, ARM/Thumb have special behavior; for now treat as "no regs" and no writeback.
-        //Revisit later if needed.
-        if (rlist != 0) {
-            setRegister(rb, curr); // writeback always to final address
-        }
-
-        return true;
-    }
-    
-    // Format 17-18: Conditional branch and SWI (0xD000-0xDFFF)
-    else if ((opcode & 0xF000) == 0xD000) {
-        uint8_t cond = (opcode >> 8) & 0xF;
-        if (cond == 0xF) {
-             // Extract SWI number from the instruction
-            uint8_t swiNumber = opcode & 0xFF;
-            
-            /*// Save state as if we were going to jump to BIOS
-            setSpsr(cpsr);
-            switchMode(SVC_MODE);
-            setRegister(LR, getRegister(PC));*/
-            
-            // Instead of jumping to vector, call our handler
-            handleSWI(swiNumber);
-            
-            // Don't modify PC, let the normal PC+2 happen
-            //std::cout << "[DECODE_THUMB] Exit: SWI emulated" << std::endl;
-            return true;
-        } else {
-            // Conditional branch
-            int8_t offset = (int8_t)(opcode & 0xFF);
-            uint32_t target = pc + 2 + (offset << 1);
-            bool should_branch = checkCondition(cond);
-            
-            std::cout << "[COND_BRANCH] PC=0x" << std::hex << pc 
-                      << " opcode=0x" << std::setw(4) << std::setfill('0') << opcode
-                      << " cond=0x" << (int)cond << " offset=" << std::dec << (int)offset
-                      << " target=0x" << std::hex << target 
-                      << " CPSR=0x" << cpsr << " branch=" << should_branch << std::dec << std::endl;
-            
-            if (should_branch) {
-                pc = target;
-                branchTaken = true;
-            }
-            
-            //std::cout << "[DECODE_THUMB] Exit: Conditional branch completed" << std::endl;
-            return true;
         }
     }
-    
-    // Format 19-20: Branch and long branch with link (0xE000-0xFFFF)
-    else if ((opcode & 0xE000) == 0xE000) {  // Branch and BL
-        // First half of BL (0xF000-0xF7FF)
-        if ((opcode & 0xF800) == 0xF000) {
-            // Save high offset in LR (sign-extended)
-            int32_t offset_high = (opcode & 0x7FF) << 12;
-            if (offset_high & (1 << 22)) offset_high |= 0xFF800000;
-            uint32_t lr_val = pc + 2 + offset_high;
-            setRegister(LR, lr_val);
-            
-            /*std::cout << "[BL FIRST HALF] PC=0x" << std::hex << pc 
-                      << " Opcode=0x" << std::setw(4) << std::setfill('0') << opcode
-                      << " offset_high=0x" << offset_high 
-                      << " LR_set_to=0x" << lr_val 
-                      << " next_PC_should_be=0x" << (pc + 2) << std::dec << std::endl;
-                      
-            std::cout << "[DECODE_THUMB] Exit: BL first half completed" << std::endl;*/
-            return true;
-        }
-        // Second half of BL (0xF800-0xFFFF)
-        else if ((opcode & 0xF800) == 0xF800) {
-            uint32_t oldLR = getRegister(LR);
-            int32_t offset_low = (opcode & 0x7FF) << 1;
-            uint32_t target = oldLR + offset_low;
-            uint32_t ret_addr = (pc + 2) | 1;
-            setRegister(LR, ret_addr);
-            
-            /*std::cout << "[BL SECOND HALF] PC=0x" << std::hex << pc
-                      << " Opcode=0x" << std::setw(4) << std::setfill('0') << opcode
-                      << " oldLR=0x" << oldLR 
-                      << " offset_low=0x" << offset_low
-                      << " target=0x" << target 
-                      << " new_LR=0x" << ret_addr << std::dec << std::endl;*/
-            
-            // Check if this looks like a valid BL sequence
-            if (oldLR == 0) {
-                std::cerr << "[BL ERROR] LR was zero! Previous BL first half was likely skipped or not executed!" << std::endl;
-                dumpROMArea(pc, 32);  // Dump ROM to see what's actually there
-            }
-            
-            pc = target & ~1;
-            branchTaken = true;
-            //std::cout << "[DECODE_THUMB] Exit: BL second half completed" << std::endl;
-            return true;
-        }
-        // Unconditional branch (0xE000-0xEFFF)
-        else {
-            int32_t offset = ((int32_t)((opcode & 0x7FF) << 21)) >> 20;
-            uint32_t target = pc + 2 + offset;
-            
-            /*std::cout << "[THUMB BRANCH] PC=0x" << std::hex << pc 
-                      << " Opcode=0x" << std::setw(4) << std::setfill('0') << opcode
-                      << " offset=0x" << offset 
-                      << " target=0x" << target << std::dec << std::endl;*/
-                      
-            pc = target;
-            branchTaken = true; 
-            //std::cout << "[DECODE_THUMB] Exit: Unconditional branch completed" << std::endl;
-            return true;
-        }
-    }
-   
-    else {
-        std::cerr << "[cpu.cpp:" << __LINE__ << "]: Unimplemented Thumb Opcode 0x" 
-                  << std::hex << opcode << " at PC=0x" << (pc - 2) << std::dec << std::endl;
-    }
-    
-    std::cout << "[DECODE_THUMB] Exit: Unhandled instruction" << std::endl;
-    
-    return false;
 }
 
 // --- Helper Implementations ---
-
-void CPU::handleThumbAddSubtract(uint16_t opcode) {
-    bool immediate_operand = (opcode >> 10) & 1;
-    bool is_subtraction = (opcode >> 9) & 1;
-    uint8_t rn_or_imm3 = (opcode >> 6) & 0x7;
-    uint8_t rs = (opcode >> 3) & 0x7;
-    uint8_t rd = opcode & 0x7;
-    
-    std::cout << "[THUMB_ADD_SUB] " << (is_subtraction ? "SUB" : "ADD") 
-              << " r" << (int)rd << ", r" << (int)rs << ", "
-              << (immediate_operand ? "#" : "r") << (int)rn_or_imm3 << std::endl;
-    
-    uint32_t op1 = getRegister(rs);
-    uint32_t op2 = immediate_operand ? rn_or_imm3 : getRegister(rn_or_imm3);
-    uint32_t result;
-    
-    if (is_subtraction) {
-        result = op1 - op2;
-        updateCVFlagsForSub(op1, op2, result);
-    } else {
-        result = op1 + op2;
-        updateCVFlagsForAdd(op1, op2, result);
-    }
-    
-    setRegister(rd, result);
-    updateNZFlags(result);
-}
-
-void CPU::handleThumbBranchExchange(uint16_t opcode) {
-    uint8_t rm = (opcode >> 3) & 0xF;
-    uint32_t target = getRegister(rm);
-    
-    std::cout << "[THUMB_BX] BX r" << (int)rm << " -> 0x" << std::hex << target << std::dec << std::endl;
-    
-    if (target & 1) {
-        // Branch to THUMB state
-        cpsr |= T_BIT;
-        pc = target & ~1;
-    } else {
-        // Branch to ARM state
-        cpsr &= ~T_BIT;
-        pc = target & ~3;
-    }
-}
-
-void CPU::branch(uint32_t targetAddress, bool link) {
-    if (link) {
-        setRegister(LR, pc + 4);   // fixed: no longer uses getRegister(PC)
-    }
-    setRegister(PC, targetAddress);
-    branchTaken = true;
-}
-
 
 void CPU::updateNZFlags(uint32_t result) {
     cpsr &= ~(N_FLAG | Z_FLAG);
     if (result == 0) cpsr |= Z_FLAG;
     if (result & N_FLAG) cpsr |= N_FLAG;
 }
-void CPU::updateCVFlagsForAdd(uint32_t op1, uint32_t op2, uint32_t result) {
-    cpsr &= ~(C_FLAG | V_FLAG);
-    if ((uint64_t)op1 + op2 > 0xFFFFFFFF) cpsr |= C_FLAG;
-    if (~(op1 ^ op2) & (op1 ^ result) & N_FLAG) cpsr |= V_FLAG;
+void CPU::setCarry(bool carry) {
+    if (carry) cpsr |= C_FLAG;
+    else cpsr &= ~C_FLAG;
 }
-void CPU::updateCVFlagsForSub(uint32_t op1, uint32_t op2, uint32_t result) {
-    cpsr &= ~(C_FLAG | V_FLAG);
-    if (op1 >= op2) cpsr |= C_FLAG;
-    if ((op1 ^ op2) & (op1 ^ result) & N_FLAG) cpsr |= V_FLAG;
+// Adds with carry and sets NZCV; subtraction is a + ~b + 1
+uint32_t CPU::addSetFlags(uint32_t a, uint32_t b, uint32_t carry) {
+    const uint64_t wide = uint64_t(a) + b + carry;
+    const uint32_t result = static_cast<uint32_t>(wide);
+    updateNZFlags(result);
+    setCarry(wide >> 32);
+    cpsr &= ~V_FLAG;
+    if (~(a ^ b) & (a ^ result) & N_FLAG) cpsr |= V_FLAG;
+    return result;
 }
 bool CPU::checkCondition(uint32_t cond) const {
     bool n = cpsr & N_FLAG, z = cpsr & Z_FLAG, c = cpsr & C_FLAG, v = cpsr & V_FLAG;
-    // Detailed flag debugging
-    //std::cout << "[FLAG_DEBUG] CPSR=0x" << std::hex << cpsr << std::dec
-    //          << " N=" << n << " Z=" << z << " C=" << c << " V=" << v << std::endl;
     bool result;
     switch (cond) {
         case 0x0: result = z; break;
         case 0x1: result = !z; break;
         case 0x2: result = c; break;
-        case 0x3: result = !c; break;  // BCC - should be false when c=true
+        case 0x3: result = !c; break;
         case 0x4: result = n; break;
         case 0x5: result = !n; break;
         case 0x6: result = v; break;
@@ -1702,9 +1054,6 @@ bool CPU::checkCondition(uint32_t cond) const {
         case 0xD: result = z || (n != v); break;
         case 0xE: result = true; break;
         default: result = false; break;
-    }
-    if (cond == 0x3) {
-        std::cout << "[BCC_DEBUG] cond=0x3 c=" << c << " !c=" << !c << " result=" << result << std::endl;
     }
     
     return result;
