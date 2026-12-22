@@ -6,6 +6,8 @@
 #include "memory.h"
 #include <iostream>
 
+class DebugTracer;
+
 // GBA display dimensions
 #define GBA_SCREEN_WIDTH 240
 #define GBA_SCREEN_HEIGHT 160
@@ -42,6 +44,8 @@ public:
     }
     bool is_debug_enabled() const { return debug_enabled; }
     void setDebugEnabled(bool enable) { debugEnabled = enable; }
+    void setDebugger(DebugTracer* tracer) { debugger = tracer; }
+    void triggerDiagnostics();
 
 private:
     void render_scanline();
@@ -79,6 +83,7 @@ private:
     
     //Debug
     bool debugEnabled = false;
+    DebugTracer* debugger = nullptr;
 };
 
 #endif // PPU_H

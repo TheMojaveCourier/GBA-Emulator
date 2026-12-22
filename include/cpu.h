@@ -47,6 +47,7 @@ public:
     void setDebugger(DebugTracer* tracer);
     void enableLegacyDebug(bool enable) { legacyDebugEnabled = enable; }
     bool isLegacyDebugEnabled() const { return legacyDebugEnabled; }
+    bool isHalted() const { return halted; }
 
     // Inlined for efficiency
     bool isThumbMode() const { return (cpsr & T_BIT) != 0; }
@@ -60,6 +61,7 @@ private:
     void debuggerTraceReturn(uint32_t from, uint32_t to);
     void debuggerTraceMemoryAccess(uint32_t addr, uint32_t value, bool isWrite, int size);
     void debuggerDumpMemoryRange(uint32_t start, uint32_t end);
+    bool branchTaken = false;
     
     // --- Banked Core State ---
     uint32_t r[13];      // R0-R12, common to all modes
@@ -101,8 +103,8 @@ private:
     uint16_t fetchThumbOpcode();
 
     // --- Decoding & Execution (All return void now) ---
-    void decodeArm(uint32_t opcode);
-    void decodeThumb(uint16_t opcode);
+    bool decodeArm(uint32_t opcode);
+    bool decodeThumb(uint16_t opcode);
 
     // --- Instruction Handlers (All return void now) ---
     void handleDataProcessing(uint32_t opcode);
@@ -110,6 +112,7 @@ private:
     void handleBranch(uint32_t opcode);
     void handleBranchExchange(uint32_t opcode);
     void handleMsr(uint32_t opcode);
+    void handleMrs(uint32_t opcode);
     void dumpROMArea(uint32_t address, int num_bytes);
     void handleSWI(uint8_t swiNumber);
     void handleBlockDataTransfer(uint32_t opcode);

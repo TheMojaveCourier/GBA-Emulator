@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 #include <stdexcept>
+#include "debug.h"
 
 // Memory-mapped IO registers
 constexpr uint32_t REG_DISPCNT  = 0x04000000;  // Display control
@@ -12,8 +13,11 @@ constexpr uint32_t REG_VCOUNT   = 0x04000006;  // Vertical counter
 constexpr uint32_t REG_IE       = 0x04000200;  // Interrupt Enable
 constexpr uint32_t REG_IF       = 0x04000202;  // Interrupt Flags
 constexpr uint32_t REG_IME      = 0x04000208;  // Interrupt Master Enable
-
-
+constexpr uint32_t REG_BG0CNT   = 0x04000008;
+constexpr uint32_t REG_BG1CNT   = 0x0400000A;
+constexpr uint32_t REG_BG2CNT   = 0x0400000C;
+constexpr uint32_t REG_BG3CNT   = 0x0400000E;
+constexpr uint32_t REG_DISPSTAT = 0x04000004;
 // Forward declaration instead of including cpu.h
 class CPU;
 
@@ -33,9 +37,11 @@ public:
     void setIME(bool value);
     bool getIME() const;
     void setDebugEnabled(bool enable) { debugEnabled = enable; }
+    void setDebugger(DebugTracer* tracer) { debugger = tracer; }
     void executeDMA(int dma_id);
     // Timer tick method to call in main loop
     void tickTimers(int cycles);
+    void raiseInterrupt(uint16_t mask);
     
 private:
     std::vector<uint8_t> bios;
@@ -49,6 +55,7 @@ private:
     bool debugDISPCNT = false;
     bool debugVRAM = false;
     bool debugEnabled = false;
+    DebugTracer* debugger = nullptr;
     bool ime = false;
     
     bool isValidWriteAddress(uint32_t address) const;
