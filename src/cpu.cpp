@@ -226,6 +226,17 @@ bool CPU::decodeArm(uint32_t opcode) {
         return true;
     }
 
+    // Multiplies (bits 7-4 = 1001) overlap the halfword transfer space, so test them first
+    if ((opcode & 0x0FC000F0) == 0x00000090) {
+        handleMultiply(opcode);
+        return true;
+    }
+
+    if ((opcode & 0x0F8000F0) == 0x00800090) {
+        handleMultiplyLong(opcode);
+        return true;
+    }
+
     // Halfword data transfer (LDRH/STRH/LDRSB/LDRSH)
     if ((opcode & 0x0E000090) == 0x00000090) {
         handleHalfwordDataTransfer(opcode);
@@ -241,17 +252,6 @@ bool CPU::decodeArm(uint32_t opcode) {
     // Block data transfer (LDM/STM)
     if (((opcode >> 25) & 0b111) == 0b100) {
         handleBlockDataTransfer(opcode);
-        return true;
-    }
-
-    // Multiply / multiply long (order doesn’t matter much as long as it’s before DP fallback)
-    if ((opcode & 0x0F0000F0) == 0x00000090) {
-        handleMultiply(opcode);
-        return true;
-    }
-
-    if ((opcode & 0x0F8000F0) == 0x00800090) {
-        handleMultiplyLong(opcode);
         return true;
     }
 
@@ -318,14 +318,16 @@ void CPU::handleMultiply(uint32_t opcode) {
     uint8_t rs = (opcode >> 8) & 0xF;      // First operand register
     uint8_t rm = opcode & 0xF;             // Second operand register
     
-    std::cout << "[MULTIPLY] " << (accumulate ? "MLA" : "MUL") 
-              << (setFlags ? "S" : "") << " r" << (int)rd 
-              << ", r" << (int)rm << ", r" << (int)rs;
-    
-    if (accumulate) {
-        std::cout << ", r" << (int)rn;
+    if (legacyDebugEnabled) {
+        std::cout << "[MULTIPLY] " << (accumulate ? "MLA" : "MUL") 
+                  << (setFlags ? "S" : "") << " r" << (int)rd 
+                  << ", r" << (int)rm << ", r" << (int)rs;
+        
+        if (accumulate) {
+            std::cout << ", r" << (int)rn;
+        }
+        std::cout << std::endl;
     }
-    std::cout << std::endl;
     
     uint32_t op1 = getRegister(rm);
     uint32_t op2 = getRegister(rs);
@@ -356,10 +358,12 @@ void CPU::handleMultiplyLong(uint32_t opcode) {
     uint8_t rs = (opcode >> 8) & 0xF;      // First operand
     uint8_t rm = opcode & 0xF;             // Second operand
     
-    std::cout << "[MULTIPLY_LONG] " << (signed_mul ? "S" : "U") 
-              << (accumulate ? "MLAL" : "MULL") 
-              << (setFlags ? "S" : "") << " r" << (int)rdLo 
-              << ", r" << (int)rdHi << ", r" << (int)rm << ", r" << (int)rs << std::endl;
+    if (legacyDebugEnabled) {
+        std::cout << "[MULTIPLY_LONG] " << (signed_mul ? "S" : "U") 
+                  << (accumulate ? "MLAL" : "MULL") 
+                  << (setFlags ? "S" : "") << " r" << (int)rdLo 
+                  << ", r" << (int)rdHi << ", r" << (int)rm << ", r" << (int)rs << std::endl;
+    }
     
     uint32_t op1 = getRegister(rm);
     uint32_t op2 = getRegister(rs);
@@ -497,48 +501,113 @@ void CPU::handleBlockDataTransfer(uint32_t opcode) {
     }
 }
 
+// Operand 2 shifter (GBATEK "ARM Opcodes: Data Processing").
+// `carry` is the C flag on entry and the shifter carry-out on return.
+static uint32_t barrelShift(uint32_t value, uint32_t type, uint32_t amount,
+                            bool immediateShift, bool& carry) {
+    if (amount == 0) {
+        if (!immediateShift || type == 0) return value;  // no shift, C unaffected
+        if (type == 3) {                                 // ROR #0 encodes RRX
+            uint32_t result = (uint32_t(carry) << 31) | (value >> 1);
+            carry = value & 1;
+            return result;
+        }
+        amount = 32;                                     // LSR #0 / ASR #0 encode #32
+    }
+
+    switch (type) {
+        case 0: // LSL
+            carry = amount <= 32 && ((value >> (32 - amount)) & 1);
+            return amount < 32 ? value << amount : 0;
+        case 1: // LSR
+            carry = amount <= 32 && ((value >> (amount - 1)) & 1);
+            return amount < 32 ? value >> amount : 0;
+        case 2: // ASR
+            if (amount > 32) amount = 32;
+            carry = (value >> (amount - 1)) & 1;
+            return static_cast<uint32_t>(static_cast<int32_t>(value) >> (amount < 32 ? amount : 31));
+        default: // ROR
+            amount &= 31;
+            if (amount) value = (value >> amount) | (value << (32 - amount));
+            carry = value >> 31;
+            return value;
+    }
+}
+
 void CPU::handleDataProcessing(uint32_t opcode) {
-    uint32_t rn_idx = (opcode >> 16) & 0xF; uint32_t rd_idx = (opcode >> 12) & 0xF;
-    bool setFlags = (opcode >> 20) & 1;
-    uint32_t op1 = getRegister(rn_idx);
-    if(rn_idx == PC) op1 = pc + 4; // PC is pipelined
+    const uint32_t rn_idx = (opcode >> 16) & 0xF;
+    const uint32_t rd_idx = (opcode >> 12) & 0xF;
+    const bool setFlags = (opcode >> 20) & 1;
+    const bool immediate = (opcode >> 25) & 1;
+    const bool registerShift = !immediate && ((opcode >> 4) & 1);
+
+    // R15 reads as instruction address + 8, or + 12 when the shift amount is in a register
+    const uint32_t pc_value = pc + (registerShift ? 12 : 8);
+    const uint32_t op1 = (rn_idx == PC) ? pc_value : getRegister(rn_idx);
+
+    const bool carry_in = (cpsr & C_FLAG) != 0;
+    bool carry = carry_in;
+    bool overflow = (cpsr & V_FLAG) != 0;
     uint32_t op2;
 
-    if (opcode & (1 << 25)) { // Immediate
-        uint32_t imm = opcode & 0xFF; uint32_t rot = ((opcode >> 8) & 0xF) * 2;
-        op2 = (imm >> rot) | (imm << (32 - rot));
-    } else { // Register
-        op2 = getRegister(opcode & 0xF);
+    if (immediate) {
+        const uint32_t imm = opcode & 0xFF;
+        const uint32_t rot = ((opcode >> 8) & 0xF) * 2;
+        op2 = imm;
+        if (rot != 0) {
+            op2 = (imm >> rot) | (imm << (32 - rot));
+            carry = op2 >> 31;
+        }
+    } else {
+        const uint32_t rm = opcode & 0xF;
+        const uint32_t type = (opcode >> 5) & 0x3;
+        const uint32_t amount = registerShift ? (getRegister((opcode >> 8) & 0xF) & 0xFF)
+                                              : ((opcode >> 7) & 0x1F);
+        const uint32_t value = (rm == PC) ? pc_value : getRegister(rm);
+        op2 = barrelShift(value, type, amount, !registerShift, carry);
     }
-    
-    uint8_t opc = (opcode >> 21) & 0xF; uint32_t result = 0;
+
+    // All arithmetic ops are an add with carry; subtraction adds the inverted operand
+    auto addWithCarry = [&](uint32_t a, uint32_t b, uint32_t c) {
+        const uint64_t wide = uint64_t(a) + b + c;
+        const uint32_t sum = static_cast<uint32_t>(wide);
+        carry = wide >> 32;
+        overflow = (~(a ^ b) & (a ^ sum)) >> 31;
+        return sum;
+    };
+
+    const uint8_t opc = (opcode >> 21) & 0xF;
+    uint32_t result = 0;
     bool write = !(opc >= 0x8 && opc <= 0xB);
 
     switch(opc) {
-        case 0x0: result=op1 & op2; break;   // AND
-        case 0x1: result=op1 ^ op2; break;   // EOR
-        case 0x2: result=op1 - op2; break;   // SUB
-        case 0x3: result=op2 - op1; break;   // RSB
-        case 0x4: result=op1 + op2; break;   // ADD
-        case 0x8: result=op1 & op2; break;   // TST
-        case 0x9: result=op1 ^ op2; break;   // TEQ
-        case 0xA: result=op1 - op2; break;   // CMP
-        case 0xB: result=op1 + op2; break;   // CMN
-        case 0xC: result=op1 | op2; break;   // ORR
-        case 0xD: result=op2; break;         // MOV
-        case 0xE: result=op1 & ~op2; break;  // BIC
-        case 0xF: result=~op2; break;        // MVN
+        case 0x0: result = op1 & op2; break;                          // AND
+        case 0x1: result = op1 ^ op2; break;                          // EOR
+        case 0x2: result = addWithCarry(op1, ~op2, 1); break;         // SUB
+        case 0x3: result = addWithCarry(op2, ~op1, 1); break;         // RSB
+        case 0x4: result = addWithCarry(op1, op2, 0); break;          // ADD
+        case 0x5: result = addWithCarry(op1, op2, carry_in); break;   // ADC
+        case 0x6: result = addWithCarry(op1, ~op2, carry_in); break;  // SBC
+        case 0x7: result = addWithCarry(op2, ~op1, carry_in); break;  // RSC
+        case 0x8: result = op1 & op2; break;                          // TST
+        case 0x9: result = op1 ^ op2; break;                          // TEQ
+        case 0xA: result = addWithCarry(op1, ~op2, 1); break;         // CMP
+        case 0xB: result = addWithCarry(op1, op2, 0); break;          // CMN
+        case 0xC: result = op1 | op2; break;                          // ORR
+        case 0xD: result = op2; break;                                // MOV
+        case 0xE: result = op1 & ~op2; break;                         // BIC
+        case 0xF: result = ~op2; break;                               // MVN
     }
     
     if (setFlags && rd_idx == PC) {
         cpsr = getSpsr();
         switchMode((CpuMode)(cpsr & MODE_MASK));
-        branchTaken = true;
     }
     else if (setFlags) {
         updateNZFlags(result);
-        if (opc==2||opc==3||opc==0xA) updateCVFlagsForSub(op1,op2,result);
-        else if (opc==4||opc==0xB) updateCVFlagsForAdd(op1,op2,result);
+        cpsr &= ~(C_FLAG | V_FLAG);
+        if (carry) cpsr |= C_FLAG;
+        if (overflow) cpsr |= V_FLAG;
     }
     if (write) {
         setRegister(rd_idx, result);

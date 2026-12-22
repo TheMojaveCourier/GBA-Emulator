@@ -254,10 +254,10 @@ void PPU::render_scanline() {
                 render_mode2_scanline();
                 break;
             case 3:
-                render_mode3_scanline();
+                render_mode3_scanline(scanline_buffer);
                 break;
             case 4:
-                render_mode4_scanline();
+                render_mode4_scanline(scanline_buffer);
                 break;
             case 5:
                 render_mode5_scanline();
@@ -665,14 +665,12 @@ void PPU::render_mode2_scanline() {
     );
 }
 
-void PPU::render_mode3_scanline() {
+void PPU::render_mode3_scanline(uint32_t* scanline_buffer) {
     // In Mode 3, VRAM is treated as a 240x160 16-bit color framebuffer
     // Each pixel is a 16-bit direct color value (RGB555)
     
     // Calculate offset into VRAM for the current scanline
     uint32_t vram_offset = current_scanline * GBA_SCREEN_WIDTH * 2; // 2 bytes per pixel
-    
-    uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
     
     // Debug display of first frame VRAM values
     if (debugEnabled && frame_count == 0 && current_scanline == 0) {
@@ -691,16 +689,9 @@ void PPU::render_mode3_scanline() {
         // Convert GBA RGB555 to RGBA8888 for display
         scanline_buffer[x] = convert_color(color16);
     }
-    
-    // Copy to pixel buffer - handled by render_scanline
-    memcpy(
-        pixel_buffer.data() + (current_scanline * GBA_SCREEN_WIDTH),
-        scanline_buffer,
-        GBA_SCREEN_WIDTH * sizeof(uint32_t)
-    );
 }
 
-void PPU::render_mode4_scanline() {
+void PPU::render_mode4_scanline(uint32_t* scanline_buffer) {
     uint16_t dispcnt = memory.read16(REG_DISPCNT);
     
     // Determine which page/framebuffer to use (bit 4 of DISPCNT)
@@ -708,8 +699,6 @@ void PPU::render_mode4_scanline() {
     
     // Calculate offset into VRAM for the current scanline
     uint32_t vram_offset = current_scanline * GBA_SCREEN_WIDTH;
-    
-    uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
     
     // Debug display of first frame VRAM values - use debugger instead of direct console output
     if (current_scanline == 0 && frame_count == 0 && debugger != nullptr) {
@@ -745,13 +734,6 @@ void PPU::render_mode4_scanline() {
         // Convert to RGBA8888
         scanline_buffer[x] = convert_color(color16);
     }
-    
-    // Copy to pixel buffer - handled by render_scanline
-    memcpy(
-        pixel_buffer.data() + (current_scanline * GBA_SCREEN_WIDTH),
-        scanline_buffer,
-        GBA_SCREEN_WIDTH * sizeof(uint32_t)
-    );
 }
 
 void PPU::render_mode5_scanline() {
