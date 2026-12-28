@@ -1,6 +1,6 @@
 CXX = g++
 # Add SDL2 flags
-CXXFLAGS = -std=c++17 -Wall -g -O0 `sdl2-config --cflags` -Iinclude
+CXXFLAGS = -std=c++17 -Wall -g -O2 `sdl2-config --cflags` -Iinclude
 # Add SDL2 linker flags
 LDFLAGS = `sdl2-config --libs`
 
