@@ -13,6 +13,7 @@ SOURCES = \
     $(SRCDIR)/debug.cpp \
     $(SRCDIR)/cpu_debug.cpp \
     $(SRCDIR)/cpu.cpp \
+    $(SRCDIR)/bios.cpp \
     $(SRCDIR)/ppu.cpp \
     $(SRCDIR)/display.cpp \
     $(SRCDIR)/main.cpp

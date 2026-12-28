@@ -118,8 +118,8 @@ int main(int argc, char* argv[]) {
                 int cycles_ran = cpu.step();
                 ppu.step(cycles_ran);
                 memory.tickTimers(cycles_ran);
-                if (cpu.isHalted()) {
-                    std::cerr << "[MAIN] CPU halted; stopping emulation loop.\n";
+                if (cpu.hasCrashed()) {
+                    std::cerr << "[MAIN] CPU crashed; stopping emulation loop.\n";
                     return 1;
                 }
             }

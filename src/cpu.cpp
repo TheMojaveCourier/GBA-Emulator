@@ -47,12 +47,14 @@ void CPU::reset() {
     for (int i = 0; i < 13; ++i) { r[i] = 0; }
     for (int i = 0; i < 5; ++i) { fiqHigh[i] = 0; }
     for (int i = 0; i < 6; ++i) { bankedSp[i] = bankedLr[i] = bankedSpsr[i] = 0; }
-    cpsr = SVC_MODE | F_FLAG | I_FLAG;
+    cpsr = SYS_MODE;  // the state the BIOS leaves for the cartridge, IRQs enabled
     bankedSp[bankOf(USR_MODE)] = 0x03007F00;
     bankedSp[bankOf(SVC_MODE)] = 0x03007FE0;
     bankedSp[bankOf(IRQ_MODE)] = 0x03007FA0;
     pc = 0x08000000;
-    ime = false; halted = false;
+    halted = false;
+    crashed = false;
+    intrWaitAddress = 0;
 }
 
 int CPU::bankOf(uint32_t mode) {
@@ -94,12 +96,19 @@ void CPU::setSpsr(uint32_t value) { if (bankOf(cpsr)) bankedSpsr[bankOf(cpsr)] =
 void CPU::switchMode(CpuMode newMode) { cpsr = (cpsr & ~MODE_MASK) | newMode; }
 
 int CPU::step() {
-    uint32_t currentExecutingAddress = pc;
+    if (crashed) return 1;
+
+    checkAndHandleInterrupts();
+    if (halted) {
+        return 4;
+    }
+
     uint32_t a = pc & 0x0FFFFFFF;
     bool exec_ok =
         (a >= 0x02000000 && a < 0x03000000) || // EWRAM
         (a >= 0x03000000 && a < 0x04000000) || // IWRAM
-        (a >= 0x08000000 && a < 0x0E000000);   // ROM
+        (a >= 0x08000000 && a < 0x0E000000) || // ROM
+        a == 0x18 || (a >= 0x128 && a < 0x140); // BIOS IRQ handler
     
     // Temporary: detect exit from known VBlank wait loop
     static bool loggedExit = false;
@@ -120,14 +129,6 @@ int CPU::step() {
     if (debuggerCheckBreakpoint(pc)) {
         debuggerDumpRegisters();
     }
-
-    checkAndHandleInterrupts();
-
-    if (halted) {
-        return 4;
-    }
-
-    if (currentExecutingAddress != pc) return 1; // interrupt redirected PC; let next step() handle it
 
     branchTaken = false; // reset before decode/execute
 
@@ -162,7 +163,7 @@ int CPU::step() {
             std::cerr << "[UNDEF] ARM fetched 0x00000000 at PC=0x"
                       << std::hex << pc << " CPSR=0x" << cpsr << std::dec << "\n";
             dumpTraceWindow();
-            halted = true;
+            crashed = true;
             return 1;
         }
 
@@ -620,10 +621,15 @@ void CPU::handleLoadStore(uint32_t opcode) {
 }
 
 void CPU::checkAndHandleInterrupts(){
-    // IRQ exception entry is not implemented yet; a pending interrupt only ends a halt
-    if (ime && !(cpsr & I_FLAG) && (readMemory16(REG_IE) & readMemory16(REG_IF))) {
-        halted = false;
-    }
+    if (!memory.pendingInterrupts()) return;
+    halted = false;  // an enabled interrupt ends a halt even if it is masked
+    if (!(memory.io16(0x208) & 1) || (cpsr & I_FLAG)) return;
+
+    bankedSpsr[bankOf(IRQ_MODE)] = cpsr;
+    bankedLr[bankOf(IRQ_MODE)] = pc + 4;  // the handler returns with SUBS PC, LR, #4
+    switchMode(IRQ_MODE);
+    cpsr = (cpsr & ~T_BIT) | I_FLAG;
+    pc = 0x00000018;
 }
 
 void CPU::handleUndefinedInstruction() {
@@ -632,7 +638,7 @@ void CPU::handleUndefinedInstruction() {
     if (!hasBios) {
         std::cerr << "[HALT-SOURCE] Undefined instr at PC=0x" << std::hex << pc
                   << " CPSR=0x" << cpsr << std::dec << "\n";
-        halted = true;
+        crashed = true;
         return;
     }
     setSpsr(cpsr);
@@ -663,126 +669,6 @@ bool CPU::isValidMemoryAddress(uint32_t address) const {
            (address >= 0x05000000 && address < 0x06000000) ||  // Palette
            (address >= 0x06000000 && address < 0x07000000) ||  // VRAM
            (address >= 0x07000000 && address < 0x08000000);    // OAM
-}
-
-void CPU::handleSWI(uint8_t swiNumber) {
-    //std::cout << "[SWI] Handling SWI #" << (int)swiNumber << " at PC=0x" << std::hex << pc << std::dec << std::endl;
-    if (debugger) {
-        debugger->traceInterrupt(swiNumber);
-    }
-    switch (swiNumber) {
-        case 0x00: // SoftReset
-          std::cout << "[SWI] SoftReset (disabled for now)" << std::endl;
-          //reset(); disabled for w.i.p. stages
-          break;
-        
-        case 0x04: // IntrWait
-            {
-                // IntrWait(bool discard_current, uint16_t wait_flags)
-                bool discard_current = getRegister(0) & 1;
-                uint16_t wait_flags = getRegister(1) & 0xFFFF;
-                
-                std::cout << "[SWI] IntrWait: discard_current=" << discard_current 
-                          << " wait_flags=0x" << std::hex << wait_flags << std::dec << std::endl;
-                
-                // Immediately return - in real hardware this would wait for interrupts
-                // For now, just pretend an interrupt occurred
-                ime = true;
-                uint16_t if_flags = readMemory16(REG_IF);
-                writeMemory16(REG_IF, if_flags | 1); // Set VBlank flag
-            }
-            break;
-            
-        /*case 0x05: // VBlankIntrWait old
-            {
-                std::cout << "[SWI] VBlankIntrWait" << std::endl;
-                
-                // This is equivalent to IntrWait(true, 1)
-                // For now, just pretend a VBlank interrupt occurred
-                ime = true;
-                uint16_t if_flags = readMemory16(REG_IF);
-                writeMemory16(REG_IF, if_flags | 1); // Set VBlank flag
-                
-                // In a real emulator, you'd wait for the PPU to signal VBlank
-                // But for now, just pretend it happened
-            }
-            break;
-        */
-        case 0x05: // VBlankIntrWait
-          std::cerr << "[HALT-SOURCE] SWI5 VBlankIntrWait at PC=0x" << std::hex << pc << std::dec << "\n";
-          ime = true;
-          halted = true;
-          break;
-          
-        case 0x06: // Div
-            {
-                // Division: r0 / r1, quotient in r0, remainder in r1
-                int32_t numerator = getRegister(0);
-                int32_t denominator = getRegister(1);
-                
-                if (denominator == 0) {
-                    // Division by zero returns specific values
-                    setRegister(0, 0);  // Quotient
-                    setRegister(1, numerator);  // Remainder
-                } else {
-                    setRegister(0, numerator / denominator);  // Quotient
-                    setRegister(1, numerator % denominator);  // Remainder
-                }
-            }
-            break;
-            
-        case 0x08: // Sqrt
-            {
-                // Square root of r0, result in r0
-                uint32_t value = getRegister(0);
-                setRegister(0, sqrt(value));
-            }
-            break;
-            
-        case 0x01: // RegisterRamReset
-            std::cout << "[SWI] RegisterRamReset" << std::endl;
-            // Clear memory areas based on r0
-            break;
-            
-        case 0x0E: // BgAffineSet
-        case 0x0F: // ObjAffineSet
-            std::cout << "[SWI] AffineSet" << std::endl;
-            // These are math operations for transformations
-            // For now, we'll skip implementation
-            break;
-            
-        default:
-            std::cout << "[SWI] Unhandled SWI number: " << (int)swiNumber << std::endl;
-            break;
-    }
-}
-
-// Helper function for square root (SWI 0x08)
-uint32_t CPU::sqrt(uint32_t value) {
-    if (value == 0) return 0;
-    
-    // Simple square root implementation using binary search
-    // This is a common algorithm used in GBA BIOS implementations
-    uint32_t res = 0;
-    uint32_t bit = 1 << 30;  // The second-to-top bit is set
-    
-    // Find the highest bit set
-    while (bit > value) {
-        bit >>= 2;
-    }
-    
-    // Perform the binary search
-    while (bit != 0) {
-        if (value >= res + bit) {
-            value -= res + bit;
-            res = (res >> 1) + bit;
-        } else {
-            res >>= 1;
-        }
-        bit >>= 2;
-    }
-    
-    return res;
 }
 
 void CPU::handleBranch(uint32_t opcode) {
@@ -1091,5 +977,8 @@ void CPU::writeMemory32(uint32_t address, uint32_t value) {
     debuggerTraceMemoryAccess(address, value, true, 4);
     memory.write32(address, value); 
 }
-uint32_t CPU::fetchArmOpcode() { return readMemory32(pc); }
+uint32_t CPU::fetchArmOpcode() {
+    if (pc < 0x4000) return memory.fetchBios(pc);  // data reads cannot see the BIOS
+    return readMemory32(pc);
+}
 uint16_t CPU::fetchThumbOpcode() { return readMemory16(pc); }

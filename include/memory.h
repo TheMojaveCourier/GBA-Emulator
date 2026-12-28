@@ -18,6 +18,19 @@ constexpr uint32_t REG_BG1CNT   = 0x0400000A;
 constexpr uint32_t REG_BG2CNT   = 0x0400000C;
 constexpr uint32_t REG_BG3CNT   = 0x0400000E;
 constexpr uint32_t REG_DISPSTAT = 0x04000004;
+
+// Interrupt bits in IE/IF
+constexpr uint16_t IRQ_VBLANK = 1 << 0;
+constexpr uint16_t IRQ_HBLANK = 1 << 1;
+constexpr uint16_t IRQ_VCOUNT = 1 << 2;
+constexpr uint16_t IRQ_TIMER0 = 1 << 3;  // timers 0-3 use bits 3-6
+constexpr uint16_t IRQ_DMA0   = 1 << 8;  // DMA 0-3 use bits 8-11
+
+// DMA start timing (DMAxCNT_H bits 12-13)
+constexpr int DMA_IMMEDIATE = 0;
+constexpr int DMA_VBLANK = 1;
+constexpr int DMA_HBLANK = 2;
+
 // Forward declaration instead of including cpu.h
 class CPU;
 
@@ -34,14 +47,22 @@ public:
     void debugLogVRAMWrites(bool enable) { debugVRAM = enable; }
     void debugLogDISPCNTWrites(bool enable) { debugDISPCNT = enable; }
     void debugLogVRAM(bool enable) { debugVRAM = enable; }
-    void setIME(bool value);
-    bool getIME() const;
     void setDebugEnabled(bool enable) { debugEnabled = enable; }
     void setDebugger(DebugTracer* tracer) { debugger = tracer; }
-    void executeDMA(int dma_id);
     // Timer tick method to call in main loop
     void tickTimers(int cycles);
+    // Run the enabled DMA channels waiting for this start timing
+    void triggerDMA(int timing);
     void raiseInterrupt(uint16_t mask);
+
+    // IO register access for the emulated hardware (no write side effects)
+    uint16_t io16(uint32_t offset) const;
+    void setIO16(uint32_t offset, uint16_t value);
+    uint16_t pendingInterrupts() const { return io16(0x200) & io16(0x202) & 0x3FFF; }
+
+    // Instruction fetch from the BIOS; updates the value seen by data reads
+    uint32_t fetchBios(uint32_t address);
+    void setBiosLatch(uint32_t value) { biosLatch = value; }
     
 private:
     std::vector<uint8_t> bios;
@@ -56,24 +77,33 @@ private:
     bool debugVRAM = false;
     bool debugEnabled = false;
     DebugTracer* debugger = nullptr;
-    bool ime = false;
-    
-    bool isValidWriteAddress(uint32_t address) const;
-    
-    // Timer related fields
-    uint16_t timer_value[4] = {0};
+    // Outside the BIOS, its reads return the last opcode fetched from it
+    uint32_t biosLatch = 0xE129F000;  // value after startup
+
+    // Byte pointer for the RAM regions (with hardware mirroring), or nullptr
+    uint8_t* ramAt(uint32_t address);
+    // Pointer to `size` readable bytes at an aligned address, or nullptr
+    const uint8_t* readable(uint32_t address, uint32_t size);
+    uint32_t biosWord(uint32_t address) const;
+    void writeIO8(uint32_t offset, uint8_t value);
+    void writeIO16(uint32_t offset, uint16_t value);
+    void writeDMAControl(int id, uint16_t value);
+    uint32_t dmaAddress(int id, bool destination) const;
+    uint32_t dmaCount(int id) const;
+    void runDMA(int id);
+
+    // Timers: the live counter is kept in the TMxCNT_L IO register
     uint16_t timer_reload[4] = {0};
-    bool timer_running[4] = {false};
-    
-    // Optional: DMA state tracking
+    uint32_t timer_cycles[4] = {0};  // cycles not yet turned into ticks
+
+    // Internal DMA registers, latched when a channel is enabled
     struct DMA_State {
         uint32_t source;
         uint32_t destination;
-        uint16_t control;
-        bool active;
+        uint32_t count;
     };
-    
-    DMA_State dma[4];
+
+    DMA_State dma[4] = {};
 };
 
 #endif // MEMORY_H

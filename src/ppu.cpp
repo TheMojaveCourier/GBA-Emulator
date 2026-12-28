@@ -66,35 +66,60 @@ PPU::PPU(Memory& mem) : memory(mem), cycle_count(0), current_scanline(0), frame_
 void PPU::step(int cycles) {
     cycle_count += cycles;
 
-    while (cycle_count >= CYCLES_PER_SCANLINE) {
+    while (true) {
+        if (!in_hblank) {
+            if (cycle_count < HBLANK_FLAG_CYCLE) break;
+            in_hblank = true;
+            start_hblank();
+        }
+        if (cycle_count < CYCLES_PER_SCANLINE) break;
         cycle_count -= CYCLES_PER_SCANLINE;
+        in_hblank = false;
+        next_scanline();
+    }
+}
 
-        // Update VCOUNT to current scanline
-        memory.write16(REG_VCOUNT, static_cast<uint16_t>(current_scanline));
+void PPU::start_hblank() {
+    uint16_t dispstat = memory.io16(REG_DISPSTAT & 0x3FF) | 0x0002;
+    memory.setIO16(REG_DISPSTAT & 0x3FF, dispstat);
 
-        // Update DISPSTAT VBlank flag (bit 0)
-        uint16_t dispstat = memory.read16(REG_DISPSTAT);
-        if (current_scanline >= 160) dispstat |= 0x0001;  // VBlank
-        else                         dispstat &= ~0x0001; // not VBlank
-        memory.write16(REG_DISPSTAT, dispstat);
+    if (current_scanline < VISIBLE_HEIGHT) {
+        render_scanline();
+        memory.triggerDMA(DMA_HBLANK);
+    }
+    if (dispstat & 0x0010) {
+        memory.raiseInterrupt(IRQ_HBLANK);
+    }
+}
 
-        // Render visible lines
-        if (current_scanline < 160) {
-            render_scanline();
+void PPU::next_scanline() {
+    current_scanline++;
+    if (current_scanline >= TOTAL_HEIGHT) {
+        current_scanline = 0;
+        frame_ready_flag = true;
+        frame_count++;
+    }
+
+    uint16_t dispstat = memory.io16(REG_DISPSTAT & 0x3FF) & ~0x0007;
+    // The VBlank flag is set on lines 160-226, not on the last line
+    if (current_scanline >= VISIBLE_HEIGHT && current_scanline < TOTAL_HEIGHT - 1) {
+        dispstat |= 0x0001;
+    }
+    bool vcount_match = current_scanline == (dispstat >> 8);
+    if (vcount_match) {
+        dispstat |= 0x0004;
+    }
+    memory.setIO16(REG_DISPSTAT & 0x3FF, dispstat);
+    memory.setIO16(REG_VCOUNT & 0x3FF, current_scanline);
+
+    if (current_scanline == VISIBLE_HEIGHT) {
+        if (dispstat & 0x0008) {
+            memory.raiseInterrupt(IRQ_VBLANK);
         }
-
-        // Fire VBlank interrupt at start of VBlank
-        if (current_scanline == 160) {
-            memory.raiseInterrupt(0x0001);
-        }
-
-        // Advance scanline
-        current_scanline++;
-        if (current_scanline >= 228) {
-            current_scanline = 0;
-            frame_ready_flag = true;
-            frame_count++;
-        }
+        memory.triggerDMA(DMA_VBLANK);
+    }
+    if (vcount_match && (dispstat & 0x0020)) {
+        memory.raiseInterrupt(IRQ_VCOUNT);
     }
 }
 
