@@ -8,7 +8,7 @@ Sound is emulated: the four Game Boy channels and both DMA sample channels, at 3
 
 All video modes (0-5) are rendered, including the rotated/scaled backgrounds, sprites (every shape and size, rotation/scaling, priorities), windows and color blending. Mosaic and the sprite-per-line limit are not emulated.
 
-SRAM and Flash (64K and 128K) cartridge saves are emulated. The type comes from the ID string in the ROM, and the save is kept next to the ROM as a raw `.sav` file (`game.gba` → `game.sav`), the same format mGBA uses. It is written once a second when changed, and on quit. EEPROM saves are not emulated yet, so games that use them cannot save.
+SRAM, Flash (64K and 128K) and EEPROM (512 bytes and 8K) cartridge saves are emulated. The type comes from the ID string in the ROM (the EEPROM size from how the game accesses it), and the save is kept next to the ROM as a raw `.sav` file (`game.gba` → `game.sav`), the same format mGBA uses. It is written once a second when changed, and on quit.
 
 ## Controls
 The keys are fixed and follow their positions on a QWERTY keyboard, so the keyboard language does not matter.
