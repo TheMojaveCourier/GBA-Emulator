@@ -1,5 +1,6 @@
 #include "ppu.h"
 #include "debug.h"
+#include <algorithm>
 #include <iostream>
 #include <cstring>
 #include <iomanip>
@@ -201,15 +202,9 @@ void PPU::render_scanline() {
     
     load_affine_references();
     
-    // Initialize scanline buffer with backdrop color (palette entry 0)
+    // The line buffer holds the composed RGBA picture
     uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
     uint16_t backdrop_color = memory.read16(PALETTE_RAM);
-    uint32_t backdrop_rgba = convert_color(backdrop_color);
-    
-    // Fill with backdrop color
-    for (int i = 0; i < GBA_SCREEN_WIDTH; i++) {
-        scanline_buffer[i] = backdrop_rgba;
-    }
     
     if (debugEnabled && current_scanline == 0 && frame_count % 60 == 0) {
         std::cout << "[PPU] Rendering in mode " << (int)mode 
@@ -268,32 +263,38 @@ void PPU::render_scanline() {
                 }
                 break;
         }
+    } else if (dispcnt & 0x0080) {
+        // Forced blank shows white
+        std::fill(scanline_buffer, scanline_buffer + GBA_SCREEN_WIDTH, 0xFFFFFFFF);
     } else {
         // Actual ROM graphics rendering based on video mode
+        std::fill(&bg_line[0][0], &bg_line[0][0] + 4 * GBA_SCREEN_WIDTH, NO_PIXEL);
+        std::fill(obj_line, obj_line + GBA_SCREEN_WIDTH, ObjPixel{NO_PIXEL, 0, false});
+        std::fill(obj_window, obj_window + GBA_SCREEN_WIDTH, false);
         switch (mode) {
             case 0:
             case 1:
             case 2:
-                render_tiled_scanline(scanline_buffer, dispcnt);
+                render_tiled_scanline(dispcnt);
                 break;
             case 3:
-                render_mode3_scanline(scanline_buffer);
+                render_mode3_scanline();
                 break;
             case 4:
-                render_mode4_scanline(scanline_buffer);
+                render_mode4_scanline();
                 break;
             case 5:
-                render_bitmap_bg(scanline_buffer, dispcnt);
+                render_bitmap_bg(dispcnt);
                 break;
             default:
                 std::cerr << "[PPU] Unsupported video mode: " << (int)mode << std::endl;
                 break;
         }
         
-        // After rendering backgrounds, render sprites if enabled
         if (dispcnt & 0x1000) { // OBJ (sprites) enabled
-            render_sprites_scanline(scanline_buffer, current_scanline);
+            render_sprites_scanline(dispcnt);
         }
+        compose_scanline(dispcnt, scanline_buffer);
     }
     
     // Copy the scanline buffer to the pixel buffer
@@ -306,186 +307,228 @@ void PPU::render_scanline() {
     step_affine_references(dispcnt);
 }
 
-void PPU::render_sprites_scanline(uint32_t* scanline_buffer, int line) {
-    // OAM (Object Attribute Memory) contains sprite data
-    // Each sprite takes 8 bytes in OAM
-    // There are 128 sprites in total (0x400 bytes of OAM)
-    
-    uint16_t dispcnt = memory.read16(REG_DISPCNT);
-    bool one_dimensional_mapping = (dispcnt & 0x0200) != 0;
-    
-    // Start from the last sprite (lowest priority) and work upward
-    for (int sprite = 127; sprite >= 0; sprite--) {
-        uint32_t oam_addr = 0x07000000 + (sprite * 8);
-        
-        // Read sprite attributes
-        uint16_t attr0 = memory.read16(oam_addr);
-        uint16_t attr1 = memory.read16(oam_addr + 2);
-        uint16_t attr2 = memory.read16(oam_addr + 4);
-        
-        // Check if sprite is disabled
-        if (((attr0 >> 8) & 0x3) == 0x2) {
-            continue; // Sprite is disabled
+void PPU::render_sprites_scanline(uint16_t dispcnt) {
+    // Width and height by shape (square, horizontal, vertical) and size
+    static const uint8_t sizes[3][4][2] = {
+        {{8, 8}, {16, 16}, {32, 32}, {64, 64}},
+        {{16, 8}, {32, 8}, {32, 16}, {64, 32}},
+        {{8, 16}, {8, 32}, {16, 32}, {32, 64}},
+    };
+    const bool one_dimensional = dispcnt & 0x0040;
+
+    // In OAM order, so that on equal priority the first sprite stays in front
+    for (int sprite = 0; sprite < 128; sprite++) {
+        const uint32_t oam_addr = OAM_BASE + sprite * 8;
+        const uint16_t attr0 = memory.read16(oam_addr);
+        const uint16_t attr1 = memory.read16(oam_addr + 2);
+        const uint16_t attr2 = memory.read16(oam_addr + 4);
+
+        const bool affine = attr0 & 0x0100;
+        const bool double_size = affine && (attr0 & 0x0200);
+        const int mode = (attr0 >> 10) & 0x3;  // normal, semi-transparent, window
+        const int shape = attr0 >> 14;
+        if ((!affine && (attr0 & 0x0200)) || mode == 3 || shape == 3) {
+            continue;  // disabled or invalid
         }
-        
-        // Extract sprite information
-        int y = attr0 & 0xFF;
-        if (y > 160) y -= 256; // Handle wrap-around
-        
-        bool affine = (attr0 & 0x0100) != 0;
-        bool double_size = affine && (attr0 & 0x0200);
-        bool mosaic = (attr0 & 0x1000) != 0;
-        bool palette_mode = (attr0 & 0x2000) != 0; // 0=16/16, 1=256/1
-        
+
+        const int width = sizes[shape][attr1 >> 14][0];
+        const int height = sizes[shape][attr1 >> 14][1];
+        // Double size gives a rotated sprite room so that it is not clipped
+        const int box_width = width << double_size;
+        const int box_height = height << double_size;
+
+        // Line of the sprite on this scanline; Y wraps at 256 and X at 512
+        const int row = (current_scanline - (attr0 & 0xFF)) & 0xFF;
+        if (row >= box_height) continue;
         int x = attr1 & 0x1FF;
-        if (x > 240) x -= 512; // Handle wrap-around
-        
-        bool h_flip = !affine && (attr1 & 0x1000);
-        bool v_flip = !affine && (attr1 & 0x2000);
-        
-        int size_key = ((attr0 >> 14) & 0x3);
-        int shape_key = ((attr1 >> 14) & 0x3);
-        
-        // Determine sprite dimensions based on shape and size
-        int width, height;
-        
-        // Shape: 0=Square, 1=Horizontal, 2=Vertical, 3=Prohibited
-        switch (shape_key) {
-            case 0: // Square
-                switch (size_key) {
-                    case 0: width = 8; height = 8; break;
-                    case 1: width = 16; height = 16; break;
-                    case 2: width = 32; height = 32; break;
-                    case 3: width = 64; height = 64; break;
-                    default: width = 8; height = 8; break;
-                }
-                break;
-            case 1: // Horizontal
-                switch (size_key) {
-                    case 0: width = 16; height = 8; break;
-                    case 1: width = 32; height = 8; break;
-                    case 2: width = 32; height = 16; break;
-                    case 3: width = 64; height = 32; break;
-                    default: width = 8; height = 8; break;
-                }
-                break;
-            case 2: // Vertical
-                switch (size_key) {
-                    case 0: width = 8; height = 16; break;
-                    case 1: width = 8; height = 32; break;
-                    case 2: width = 16; height = 32; break;
-                    case 3: width = 32; height = 64; break;
-                    default: width = 8; height = 8; break;
-                }
-                break;
-            default:
-                continue; // Invalid shape, skip this sprite
-        }
-        
-        // Apply double size if needed (for affine sprites)
-        if (double_size) {
-            width *= 2;
-            height *= 2;
-        }
-        
-        // Check if this scanline intersects with the sprite
-        if (line < y || line >= y + height) {
-            continue; // Scanline doesn't intersect the sprite
-        }
-        
-        // Calculate which line of the sprite we're drawing
-        int sprite_line = line - y;
-        if (v_flip) sprite_line = height - 1 - sprite_line;
-        
-        // Extract other attributes
-        int tile_num = attr2 & 0x3FF;
-        int priority = (attr2 >> 10) & 0x3;
-        int palette_bank = (attr2 >> 12) & 0xF; // Only used for 16-color sprites
-        
+        if (x >= 256) x -= 512;
+
+        const int tile = attr2 & 0x3FF;
         // In bitmap modes the bitmap occupies the first 512 sprite tiles
-        if ((dispcnt & 0x7) >= 3 && tile_num < 512) {
-            continue;
+        if ((dispcnt & 0x7) >= 3 && tile < 512) continue;
+
+        const bool colors256 = attr0 & 0x2000;
+        const uint8_t priority = (attr2 >> 10) & 0x3;
+        // 16-color sprites pick one of 16 palettes
+        const uint32_t palette = PALETTE_RAM + 0x200 + (colors256 ? 0 : (attr2 >> 12) * 32);
+
+        // Texture position of the first pixel and its step per screen pixel,
+        // with 8 fraction bits
+        int tex_x, tex_y, step_x, step_y = 0;
+        if (affine) {
+            // The parameters of 32 matrices are interleaved with the sprites
+            const uint32_t matrix = OAM_BASE + ((attr1 >> 9) & 0x1F) * 32 + 6;
+            const int pa = static_cast<int16_t>(memory.read16(matrix));
+            const int pb = static_cast<int16_t>(memory.read16(matrix + 8));
+            const int pc = static_cast<int16_t>(memory.read16(matrix + 16));
+            const int pd = static_cast<int16_t>(memory.read16(matrix + 24));
+            // Rotate and scale around the center
+            const int dx = -box_width / 2;
+            const int dy = row - box_height / 2;
+            tex_x = pa * dx + pb * dy + (width << 7);
+            tex_y = pc * dx + pd * dy + (height << 7);
+            step_x = pa;
+            step_y = pc;
+        } else {
+            const bool h_flip = attr1 & 0x1000;
+            const bool v_flip = attr1 & 0x2000;
+            tex_x = (h_flip ? width - 1 : 0) << 8;
+            tex_y = (v_flip ? height - 1 - row : row) << 8;
+            step_x = h_flip ? -256 : 256;
         }
-        
-        // Now render the sprite line
-        for (int sx = 0; sx < width; sx++) {
-            int screen_x = x + sx;
-            
-            // Skip if off-screen
-            if (screen_x < 0 || screen_x >= GBA_SCREEN_WIDTH) {
+
+        for (int i = 0; i < box_width; i++, tex_x += step_x, tex_y += step_y) {
+            const int screen_x = x + i;
+            const int px = tex_x >> 8;
+            const int py = tex_y >> 8;
+            if (screen_x < 0 || screen_x >= GBA_SCREEN_WIDTH ||
+                px < 0 || px >= width || py < 0 || py >= height) {
                 continue;
             }
-            
-            // Calculate which pixel of the sprite to draw
-            int sprite_x = sx;
-            if (h_flip) sprite_x = width - 1 - sx;
-            
-            // Calculate tile and pixel coordinates
-            int tile_x = sprite_x / 8;
-            int tile_y = sprite_line / 8;
-            int pixel_x = sprite_x % 8;
-            int pixel_y = sprite_line % 8;
-            
-            // Calculate which tile to use
-            int tile_id;
-            if (one_dimensional_mapping) {
-                // 1D mapping - tiles are arranged in a single row
-                tile_id = tile_num + tile_y * (width / 8) + tile_x;
+
+            // Tile numbers count 32-byte units, so 256-color tiles take two
+            const int units = colors256 ? 2 : 1;
+            int tile_num;
+            if (one_dimensional) {
+                tile_num = tile + ((py / 8) * (width / 8) + px / 8) * units;
             } else {
-                // 2D mapping - tiles are arranged in a 2D grid (32 tiles wide)
-                tile_id = tile_num + tile_y * 32 + tile_x;
+                // 2D mapping: a 32x32 grid of tiles that wraps within a row
+                const int column = (colors256 ? tile & ~1 : tile) + (px / 8) * units;
+                tile_num = ((tile + (py / 8) * 32) & 0x3E0) | (column & 0x1F);
             }
-            
-            // Calculate the tile data address
-            uint32_t tile_addr;
-            uint8_t color_idx;
-            
-            if (palette_mode) {
-                // 256-color / 1 palette mode (8 bits per pixel)
-                tile_addr = 0x06010000 + (tile_id * 64) + (pixel_y * 8) + pixel_x;
-                color_idx = memory.read8(tile_addr);
-            } else {
-                // 16-color / 16 palette mode (4 bits per pixel)
-                tile_addr = 0x06010000 + (tile_id * 32) + (pixel_y * 4) + (pixel_x / 2);
-                uint8_t byte = memory.read8(tile_addr);
-                
-                // Extract the correct 4 bits
-                if (pixel_x & 1) {
-                    color_idx = byte >> 4;
-                } else {
-                    color_idx = byte & 0xF;
-                }
-                
-                // If not transparent, apply palette bank
-                if (color_idx != 0) {
-                    color_idx += palette_bank * 16;
-                }
-            }
-            
-            // Skip transparent pixels
-            if (color_idx == 0) {
+            const int pixel = (py % 8) * 8 + px % 8;
+            const uint32_t offset = (tile_num * 32 + (colors256 ? pixel : pixel / 2)) & 0x7FFF;
+            uint8_t color_index = memory.read8(VRAM_BASE + 0x10000 + offset);
+            if (!colors256) color_index = (px & 1) ? color_index >> 4 : color_index & 0xF;
+
+            if (mode == 2) {
+                // Window sprites are invisible; their pixels form the OBJ window
+                if (color_index != 0) obj_window[screen_x] = true;
                 continue;
             }
-            
-            // Get the color from the palette
-            uint16_t color;
-            if (palette_mode) {
-                // 256-color sprites use the second half of palette memory
-                color = memory.read16(PALETTE_RAM + 0x200 + color_idx * 2);
-            } else {
-                // 16-color sprites also use the second half of palette memory
-                color = memory.read16(PALETTE_RAM + 0x200 + color_idx * 2);
+            ObjPixel& target = obj_line[screen_x];
+            if (target.color != NO_PIXEL && priority >= target.priority) continue;
+            if (color_index != 0) {
+                target.color = memory.read16(palette + color_index * 2) & 0x7FFF;
+                target.semi_transparent = mode == 1;
             }
-            
-            // Draw the pixel (for now, ignore priority and alpha blending)
-            // In a more complete implementation, you'd check layer priorities
-            scanline_buffer[screen_x] = convert_color(color);
+            // As on hardware, even a transparent pixel passes on its priority
+            target.priority = priority;
         }
     }
 }
 
+// Is a position inside a window? One that ends before it starts wraps around.
+static bool in_window(int position, uint16_t bounds) {
+    const int start = bounds >> 8;
+    const int end = bounds & 0xFF;
+    return start <= end ? position >= start && position < end
+                        : position >= start || position < end;
+}
+
+// Color effects work on the 8-bit channels, as in mGBA
+static uint32_t blend_colors(uint32_t top, uint32_t under, int eva, int evb) {
+    uint32_t result = 0xFF000000;
+    for (int shift = 0; shift < 24; shift += 8) {
+        const int channel = (((top >> shift) & 0xFF) * eva + ((under >> shift) & 0xFF) * evb) / 16;
+        result |= std::min(channel, 255) << shift;
+    }
+    return result;
+}
+
+// Moves each channel towards `target` (255 brightens, 0 darkens) by evy/16
+static uint32_t fade_color(uint32_t color, int target, int evy) {
+    uint32_t result = 0xFF000000;
+    for (int shift = 0; shift < 24; shift += 8) {
+        const int channel = (color >> shift) & 0xFF;
+        result |= (channel + (target - channel) * evy / 16) << shift;
+    }
+    return result;
+}
+
+void PPU::compose_scanline(uint16_t dispcnt, uint32_t* scanline_buffer) {
+    // What each pixel may show: BG0-3 (bits 0-3), OBJ (4), color effects (5)
+    const uint16_t winin = memory.read16(REG_WININ);
+    const uint16_t winout = memory.read16(REG_WINOUT);
+    uint8_t enabled[GBA_SCREEN_WIDTH];
+    for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
+        if (!(dispcnt & 0xE000)) enabled[x] = 0x3F;  // windows are off
+        else if ((dispcnt & 0x8000) && obj_window[x]) enabled[x] = (winout >> 8) & 0x3F;
+        else enabled[x] = winout & 0x3F;
+    }
+    for (int window = 1; window >= 0; window--) {  // WIN0 goes in front of WIN1
+        if (!(dispcnt & (0x2000 << window)) ||
+            !in_window(current_scanline, memory.read16(REG_WIN0V + window * 2))) {
+            continue;
+        }
+        const uint16_t bounds = memory.read16(REG_WIN0H + window * 2);
+        for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
+            if (in_window(x, bounds)) enabled[x] = (winin >> (window * 8)) & 0x3F;
+        }
+    }
+
+    // Backgrounds from front to back: by priority, then by number
+    int order[4], priorities[4], count = 0;
+    for (int priority = 0; priority < 4; priority++) {
+        for (int bg = 0; bg < 4; bg++) {
+            if ((memory.read16(REG_BG0CNT + bg * 2) & 0x3) == priority) {
+                order[count] = bg;
+                priorities[count++] = priority;
+            }
+        }
+    }
+
+    const uint16_t bldcnt = memory.read16(REG_BLDCNT);
+    const int effect = (bldcnt >> 6) & 0x3;  // none, blend, brighten, darken
+    const uint16_t bldalpha = memory.read16(REG_BLDALPHA);
+    const int eva = std::min(bldalpha & 0x1F, 16);
+    const int evb = std::min((bldalpha >> 8) & 0x1F, 16);
+    const int evy = std::min(memory.read16(REG_BLDY) & 0x1F, 16);
+    const uint16_t backdrop = memory.read16(PALETTE_RAM) & 0x7FFF;
+
+    for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
+        // The two front-most layers: 0-3 are BGs, 4 is OBJ and 5 the backdrop
+        int layer[2] = {5, 5};
+        uint16_t color[2] = {backdrop, backdrop};
+        int found = 0;
+        const ObjPixel& obj = obj_line[x];
+        bool obj_pending = (enabled[x] & 0x10) && obj.color != NO_PIXEL;
+        for (int i = 0; i <= 4 && found < 2; i++) {
+            // A sprite goes in front of backgrounds with the same priority
+            if (obj_pending && (i == 4 || obj.priority <= priorities[i])) {
+                layer[found] = 4;
+                color[found++] = obj.color;
+                obj_pending = false;
+            }
+            if (i < 4 && found < 2) {
+                const int bg = order[i];
+                if ((enabled[x] & (1 << bg)) && bg_line[bg][x] != NO_PIXEL) {
+                    layer[found] = bg;
+                    color[found++] = bg_line[bg][x];
+                }
+            }
+        }
+
+        uint32_t result = convert_color(color[0]);
+        const bool second_target = layer[0] != 5 && (bldcnt & (0x100 << layer[1]));
+        if (layer[0] == 4 && obj.semi_transparent && second_target) {
+            // Semi-transparent sprites blend whatever the mode and windows say
+            result = blend_colors(result, convert_color(color[1]), eva, evb);
+        } else if ((enabled[x] & 0x20) && (bldcnt & (1 << layer[0]))) {
+            if (effect == 1 && second_target) {
+                result = blend_colors(result, convert_color(color[1]), eva, evb);
+            } else if (effect == 2) {
+                result = fade_color(result, 255, evy);
+            } else if (effect == 3) {
+                result = fade_color(result, 0, evy);
+            }
+        }
+        scanline_buffer[x] = result;
+    }
+}
+
 // Modes 0-2: tile backgrounds
-void PPU::render_tiled_scanline(uint32_t* scanline_buffer, uint16_t dispcnt) {
+void PPU::render_tiled_scanline(uint16_t dispcnt) {
     // Backgrounds that exist in modes 0, 1 and 2, and which of those are affine
     static const uint8_t existing[3] = {0xF, 0x7, 0xC};
     static const uint8_t affine[3] = {0x0, 0x4, 0xC};
@@ -500,21 +543,17 @@ void PPU::render_tiled_scanline(uint32_t* scanline_buffer, uint16_t dispcnt) {
         std::cout << std::endl;
     }
 
-    // Paint back to front: lowest priority first, and BG3 behind BG0 on a tie
-    for (int priority = 3; priority >= 0; priority--) {
-        for (int bg = 3; bg >= 0; bg--) {
-            if (!(enabled & (1 << bg))) continue;
-            if ((memory.read16(REG_BG0CNT + bg * 2) & 0x3) != priority) continue;
-            if (affine[mode] & (1 << bg)) {
-                render_affine_bg(bg, scanline_buffer);
-            } else {
-                render_text_bg(bg, scanline_buffer);
-            }
+    for (int bg = 0; bg < 4; bg++) {
+        if (!(enabled & (1 << bg))) continue;
+        if (affine[mode] & (1 << bg)) {
+            render_affine_bg(bg);
+        } else {
+            render_text_bg(bg);
         }
     }
 }
 
-void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer) {
+void PPU::render_text_bg(int bg_index) {
     // Read BG control register for this background
     uint16_t bg_cnt = memory.read16(REG_BG0CNT + bg_index * 2);
     
@@ -609,15 +648,13 @@ void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer) {
         
         // Only draw if the color isn't transparent (0)
         if (color_index != 0) {
-            // Get the color from the palette
-            uint16_t color16 = memory.read16(PALETTE_RAM + color_index * 2);
-            scanline_buffer[x] = convert_color(color16);
+            bg_line[bg_index][x] = memory.read16(PALETTE_RAM + color_index * 2) & 0x7FFF;
         }
     }
 }
 
 // Modes 1 and 2: rotated/scaled tile backgrounds (BG2 and BG3)
-void PPU::render_affine_bg(int bg_index, uint32_t* scanline_buffer) {
+void PPU::render_affine_bg(int bg_index) {
     const uint16_t bg_cnt = memory.read16(REG_BG0CNT + bg_index * 2);
     const uint32_t char_base_addr = VRAM_BASE + ((bg_cnt >> 2) & 0x3) * 0x4000;
     const uint32_t screen_base_addr = VRAM_BASE + ((bg_cnt >> 8) & 0x1F) * 0x800;
@@ -646,13 +683,13 @@ void PPU::render_affine_bg(int bg_index, uint32_t* scanline_buffer) {
         const uint8_t color_index =
             memory.read8(char_base_addr + tile_id * 64 + (map_y % 8) * 8 + map_x % 8);
         if (color_index != 0) {
-            scanline_buffer[x] = convert_color(memory.read16(PALETTE_RAM + color_index * 2));
+            bg_line[bg_index][x] = memory.read16(PALETTE_RAM + color_index * 2) & 0x7FFF;
         }
     }
 }
 
 // Modes 3-5: BG2 is a bitmap, rotated/scaled like an affine background
-void PPU::render_bitmap_bg(uint32_t* scanline_buffer, uint16_t dispcnt) {
+void PPU::render_bitmap_bg(uint16_t dispcnt) {
     if (!(dispcnt & 0x0400)) {
         return;  // BG2 disabled
     }
@@ -679,10 +716,10 @@ void PPU::render_bitmap_bg(uint32_t* scanline_buffer, uint16_t dispcnt) {
         if (mode == 4) {
             const uint8_t color_index = memory.read8(frame + pixel);
             if (color_index != 0) {
-                scanline_buffer[x] = convert_color(memory.read16(PALETTE_RAM + color_index * 2));
+                bg_line[2][x] = memory.read16(PALETTE_RAM + color_index * 2) & 0x7FFF;
             }
         } else {
-            scanline_buffer[x] = convert_color(memory.read16(frame + pixel * 2));
+            bg_line[2][x] = memory.read16(frame + pixel * 2) & 0x7FFF;
         }
     }
 }
@@ -717,7 +754,7 @@ void PPU::step_affine_references(uint16_t dispcnt) {
     }
 }
 
-void PPU::render_mode3_scanline(uint32_t* scanline_buffer) {
+void PPU::render_mode3_scanline() {
     // In Mode 3, VRAM is treated as a 240x160 16-bit color framebuffer
     // Each pixel is a 16-bit direct color value (RGB555)
     
@@ -731,10 +768,10 @@ void PPU::render_mode3_scanline(uint32_t* scanline_buffer) {
         std::cout << std::dec << std::endl;
     }
     
-    render_bitmap_bg(scanline_buffer, memory.read16(REG_DISPCNT));
+    render_bitmap_bg(memory.read16(REG_DISPCNT));
 }
 
-void PPU::render_mode4_scanline(uint32_t* scanline_buffer) {
+void PPU::render_mode4_scanline() {
     uint16_t dispcnt = memory.read16(REG_DISPCNT);
     
     // Determine which page/framebuffer to use (bit 4 of DISPCNT)
@@ -763,7 +800,7 @@ void PPU::render_mode4_scanline(uint32_t* scanline_buffer) {
         debugger->traceBitmapData(VRAM_BASE, 16, frame_offset);
     }
     
-    render_bitmap_bg(scanline_buffer, dispcnt);
+    render_bitmap_bg(dispcnt);
 }
 
 uint32_t PPU::convert_color(uint16_t gba_color) {

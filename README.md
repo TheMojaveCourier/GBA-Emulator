@@ -4,7 +4,9 @@ Basic display capabilities, working on adding display from rom file instead from
 
 Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed. The sound BIOS functions do nothing.
 
-All video modes (0-5) are rendered, including the rotated/scaled backgrounds. Sprites are basic: no rotation/scaling and no priority against backgrounds.
+All video modes (0-5) are rendered, including the rotated/scaled backgrounds, sprites (every shape and size, rotation/scaling, priorities), windows and color blending. Mosaic and the sprite-per-line limit are not emulated.
+
+There is no keyboard input or cartridge saving yet.
 
 ## To compile simply use the make file
 ```
