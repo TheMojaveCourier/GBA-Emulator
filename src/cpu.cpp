@@ -277,7 +277,8 @@ uint32_t CPU::loadWord(uint32_t address) {
 }
 
 uint32_t CPU::loadHalf(uint32_t address) {
-    const uint32_t value = readMemory16(address & ~1u);
+    // Memory aligns the address itself; save memory needs the odd one
+    const uint32_t value = readMemory16(address);
     return (address & 1) ? (value >> 8) | (value << 24) : value;
 }
 

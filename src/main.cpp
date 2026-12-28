@@ -45,6 +45,7 @@ int main(int argc, char* argv[]) {
         Memory memory;
         memory.debugLogVRAM(true);
         memory.loadRom(romData);
+        memory.save().open(romPath);
         memory.debugLogVRAMWrites(true);
         memory.debugLogDISPCNTWrites(true);
         memory.setDebugEnabled(enableLegacyDebug);
@@ -107,7 +108,8 @@ int main(int argc, char* argv[]) {
         }
 
         cpu.reset();
-                
+        
+        int frames = 0;
         while (!display.should_close()) {
             display.handle_events();
             memory.setIO16(0x130, 0x03FF & ~display.pressed_keys());  // KEYINPUT: 0 = held
@@ -145,6 +147,9 @@ int main(int argc, char* argv[]) {
             // Playing the frame's sound also holds the emulator at 59.73 fps
             audio.play(memory.sound().samples);
             memory.sound().samples.clear();
+            
+            // Once a second, so a crash loses little (quitting saves too)
+            if (++frames % 60 == 0) memory.save().flush();
         }
     }
     catch (const std::exception& e) {
