@@ -199,6 +199,8 @@ void PPU::render_scanline() {
     // Extract video mode (0-5)
     uint8_t mode = dispcnt & 0x7;
     
+    load_affine_references();
+    
     // Initialize scanline buffer with backdrop color (palette entry 0)
     uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
     uint16_t backdrop_color = memory.read16(PALETTE_RAM);
@@ -270,13 +272,9 @@ void PPU::render_scanline() {
         // Actual ROM graphics rendering based on video mode
         switch (mode) {
             case 0:
-                render_mode0_scanline(scanline_buffer, dispcnt);
-                break;
             case 1:
-                render_mode1_scanline();
-                break;
             case 2:
-                render_mode2_scanline();
+                render_tiled_scanline(scanline_buffer, dispcnt);
                 break;
             case 3:
                 render_mode3_scanline(scanline_buffer);
@@ -285,7 +283,7 @@ void PPU::render_scanline() {
                 render_mode4_scanline(scanline_buffer);
                 break;
             case 5:
-                render_mode5_scanline();
+                render_bitmap_bg(scanline_buffer, dispcnt);
                 break;
             default:
                 std::cerr << "[PPU] Unsupported video mode: " << (int)mode << std::endl;
@@ -304,6 +302,8 @@ void PPU::render_scanline() {
         scanline_buffer,
         GBA_SCREEN_WIDTH * sizeof(uint32_t)
     );
+
+    step_affine_references(dispcnt);
 }
 
 void PPU::render_sprites_scanline(uint32_t* scanline_buffer, int line) {
@@ -402,6 +402,11 @@ void PPU::render_sprites_scanline(uint32_t* scanline_buffer, int line) {
         int priority = (attr2 >> 10) & 0x3;
         int palette_bank = (attr2 >> 12) & 0xF; // Only used for 16-color sprites
         
+        // In bitmap modes the bitmap occupies the first 512 sprite tiles
+        if ((dispcnt & 0x7) >= 3 && tile_num < 512) {
+            continue;
+        }
+        
         // Now render the sprite line
         for (int sx = 0; sx < width; sx++) {
             int screen_x = x + sx;
@@ -479,97 +484,41 @@ void PPU::render_sprites_scanline(uint32_t* scanline_buffer, int line) {
     }
 }
 
-// Implement a simple version of Mode 0 rendering
-void PPU::render_mode0_scanline(uint32_t* scanline_buffer, uint16_t dispcnt) {
-    // Check which backgrounds are enabled
-    bool bg0_enabled = (dispcnt & 0x0100) != 0;
-    bool bg1_enabled = (dispcnt & 0x0200) != 0;
-    bool bg2_enabled = (dispcnt & 0x0400) != 0;
-    bool bg3_enabled = (dispcnt & 0x0800) != 0;
-    // Render backgrounds in priority order (3->2->1->0)
-    // This ensures lower priority BGs appear behind higher priority ones
-    
-    // Create a priority buffer to track what's been drawn
-    uint8_t priority_buffer[GBA_SCREEN_WIDTH] = {4}; // 4 = nothing drawn yet (0-3 are valid priorities)
-    
-    // For debugging - in the first frame, output what BGs are enabled
+// Modes 0-2: tile backgrounds
+void PPU::render_tiled_scanline(uint32_t* scanline_buffer, uint16_t dispcnt) {
+    // Backgrounds that exist in modes 0, 1 and 2, and which of those are affine
+    static const uint8_t existing[3] = {0xF, 0x7, 0xC};
+    static const uint8_t affine[3] = {0x0, 0x4, 0xC};
+    const int mode = dispcnt & 0x7;
+    const int enabled = (dispcnt >> 8) & existing[mode];
+
     if (debugEnabled && current_scanline == 0 && frame_count == 0) {
-        std::cout << "[PPU] Mode 0 BGs enabled: " 
-                  << (bg0_enabled ? "BG0 " : "")
-                  << (bg1_enabled ? "BG1 " : "")
-                  << (bg2_enabled ? "BG2 " : "")
-                  << (bg3_enabled ? "BG3 " : "")
-                  << std::endl;
-    }
-    
-    // Debug options
-    if (debug_enabled) {
-        // Create a debug pattern based on frame count
-        uint8_t pattern_type = (frame_count / 30) % 3;
-        
-        // Different debug patterns
-        switch (pattern_type) {
-            case 0: // RGB gradient
-                for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
-                    uint8_t r = x / 8 * 16;  // Horizontal gradient
-                    uint8_t g = current_scanline / 8 * 16;  // Vertical gradient
-                    uint8_t b = (x + current_scanline) / 16 * 16;  // Diagonal gradient
-                    
-                    scanline_buffer[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                }
-                break;
-                
-            case 1: // Checkerboard
-                for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
-                    bool isWhite = ((x / 16) + (current_scanline / 16)) % 2 == 0;
-                    scanline_buffer[x] = isWhite ? 0xFFFFFFFF : 0xFF000000;
-                }
-                break;
-                
-            case 2: // Rainbow
-                for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
-                    int hue = (x + current_scanline + frame_count) % 360;
-                    float h = hue / 60.0f;
-                    float s = 1.0f;
-                    float v = 1.0f;
-                    
-                    // Simple HSV to RGB conversion
-                    int i = (int)h;
-                    float f = h - i;
-                    float p = v * (1.0f - s);
-                    float q = v * (1.0f - s * f);
-                    float t = v * (1.0f - s * (1.0f - f));
-                    
-                    uint8_t r, g, b;
-                    switch (i) {
-                        case 0: r = v * 255; g = t * 255; b = p * 255; break;
-                        case 1: r = q * 255; g = v * 255; b = p * 255; break;
-                        case 2: r = p * 255; g = v * 255; b = t * 255; break;
-                        case 3: r = p * 255; g = q * 255; b = v * 255; break;
-                        case 4: r = t * 255; g = p * 255; b = v * 255; break;
-                        default: r = v * 255; g = p * 255; b = q * 255; break;
-                    }
-                    
-                    scanline_buffer[x] = 0xFF000000 | (r << 16) | (g << 8) | b;
-                }
-                break;
+        std::cout << "[PPU] Mode " << mode << " BGs enabled: ";
+        for (int bg = 0; bg < 4; bg++) {
+            if (enabled & (1 << bg)) std::cout << "BG" << bg << " ";
         }
-        return;
+        std::cout << std::endl;
     }
-    
-    // Draw backgrounds in reverse order (lowest priority first)
-    if (bg3_enabled) render_text_bg(3, scanline_buffer, priority_buffer);
-    if (bg2_enabled) render_text_bg(2, scanline_buffer, priority_buffer);
-    if (bg1_enabled) render_text_bg(1, scanline_buffer, priority_buffer);
-    if (bg0_enabled) render_text_bg(0, scanline_buffer, priority_buffer);
+
+    // Paint back to front: lowest priority first, and BG3 behind BG0 on a tie
+    for (int priority = 3; priority >= 0; priority--) {
+        for (int bg = 3; bg >= 0; bg--) {
+            if (!(enabled & (1 << bg))) continue;
+            if ((memory.read16(REG_BG0CNT + bg * 2) & 0x3) != priority) continue;
+            if (affine[mode] & (1 << bg)) {
+                render_affine_bg(bg, scanline_buffer);
+            } else {
+                render_text_bg(bg, scanline_buffer);
+            }
+        }
+    }
 }
 
-void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer, uint8_t* priority_buffer) {
+void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer) {
     // Read BG control register for this background
     uint16_t bg_cnt = memory.read16(REG_BG0CNT + bg_index * 2);
     
     // Extract BG parameters
-    uint8_t priority = bg_cnt & 0x3;  // Priority (0-3, lower = higher priority)
     uint8_t char_base_block = (bg_cnt >> 2) & 0x3;
     uint8_t mosaic = (bg_cnt >> 6) & 0x1;
     uint8_t colors = (bg_cnt >> 7) & 0x1; // 0=16/16, 1=256/1
@@ -593,15 +542,15 @@ void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer, uint8_t* prior
         case 3: screen_width = 64; screen_height = 64; break;
     }
     
-    // Calculate the pixel Y coordinate in the tilemap
-    int y = (current_scanline + v_offset) & 0x1FF;
+    // Calculate the pixel Y coordinate in the tilemap; scrolling wraps within the map
+    int y = (current_scanline + v_offset) & (screen_height * 8 - 1);
     int tile_y = y & 7;
     int map_y = y >> 3;
     
     // For each pixel in the scanline
     for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
         // Calculate the pixel X coordinate in the tilemap
-        int map_x = (x + h_offset) & 0x1FF;
+        int map_x = (x + h_offset) & (screen_width * 8 - 1);
         int tile_x = map_x & 7;
         int map_tile_x = map_x >> 3;
         
@@ -633,9 +582,16 @@ void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer, uint8_t* prior
         
         if (colors) {  // 256 colors / 1 palette
             tile_addr = char_base_addr + tile_id * 64 + final_tile_y * 8 + final_tile_x;
-            color_index = memory.read8(tile_addr);
         } else {  // 16 colors / 16 palettes
             tile_addr = char_base_addr + tile_id * 32 + final_tile_y * 4 + (final_tile_x / 2);
+        }
+        if (tile_addr >= VRAM_BASE + 0x10000) {
+            continue;  // backgrounds cannot reach the sprite tiles
+        }
+        
+        if (colors) {
+            color_index = memory.read8(tile_addr);
+        } else {
             uint8_t tile_data = memory.read8(tile_addr);
             
             // Extract the correct 4 bits
@@ -651,51 +607,119 @@ void PPU::render_text_bg(int bg_index, uint32_t* scanline_buffer, uint8_t* prior
             }
         }
         
-        // Only draw if the color isn't transparent (0) and this BG has higher priority
-        if (color_index != 0 && priority <= priority_buffer[x]) {
+        // Only draw if the color isn't transparent (0)
+        if (color_index != 0) {
             // Get the color from the palette
             uint16_t color16 = memory.read16(PALETTE_RAM + color_index * 2);
             scanline_buffer[x] = convert_color(color16);
-            priority_buffer[x] = priority;  // Update priority buffer
         }
     }
 }
 
-// For now, implement simplified versions of other modes
-void PPU::render_mode1_scanline() {
-    // Fill with a blue color for testing
-    uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
-    for (int i = 0; i < GBA_SCREEN_WIDTH; i++) {
-        scanline_buffer[i] = 0xFF0000FF; // Blue color (RGBA)
+// Modes 1 and 2: rotated/scaled tile backgrounds (BG2 and BG3)
+void PPU::render_affine_bg(int bg_index, uint32_t* scanline_buffer) {
+    const uint16_t bg_cnt = memory.read16(REG_BG0CNT + bg_index * 2);
+    const uint32_t char_base_addr = VRAM_BASE + ((bg_cnt >> 2) & 0x3) * 0x4000;
+    const uint32_t screen_base_addr = VRAM_BASE + ((bg_cnt >> 8) & 0x1F) * 0x800;
+    const bool wraparound = bg_cnt & 0x2000;
+    const int size = 128 << (bg_cnt >> 14);  // affine maps are square
+
+    // PA and PC are the texture step for each screen pixel
+    const uint32_t matrix = REG_BG2PA + (bg_index - 2) * 0x10;
+    const int16_t pa = memory.read16(matrix);
+    const int16_t pc = memory.read16(matrix + 4);
+    int32_t ref_x = affine_ref[(bg_index - 2) * 2];
+    int32_t ref_y = affine_ref[(bg_index - 2) * 2 + 1];
+
+    for (int x = 0; x < GBA_SCREEN_WIDTH; x++, ref_x += pa, ref_y += pc) {
+        int map_x = ref_x >> 8;
+        int map_y = ref_y >> 8;
+        if (wraparound) {
+            map_x &= size - 1;
+            map_y &= size - 1;
+        } else if (map_x < 0 || map_x >= size || map_y < 0 || map_y >= size) {
+            continue;
+        }
+
+        // Map entries are single bytes and tiles always use 256 colors
+        const uint8_t tile_id = memory.read8(screen_base_addr + (map_y / 8) * (size / 8) + map_x / 8);
+        const uint8_t color_index =
+            memory.read8(char_base_addr + tile_id * 64 + (map_y % 8) * 8 + map_x % 8);
+        if (color_index != 0) {
+            scanline_buffer[x] = convert_color(memory.read16(PALETTE_RAM + color_index * 2));
+        }
     }
-    
-    memcpy(
-        pixel_buffer.data() + (current_scanline * GBA_SCREEN_WIDTH),
-        scanline_buffer,
-        GBA_SCREEN_WIDTH * sizeof(uint32_t)
-    );
 }
 
-void PPU::render_mode2_scanline() {
-    // Fill with a green color for testing
-    uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
-    for (int i = 0; i < GBA_SCREEN_WIDTH; i++) {
-        scanline_buffer[i] = 0xFF00FF00; // Green color (RGBA)
+// Modes 3-5: BG2 is a bitmap, rotated/scaled like an affine background
+void PPU::render_bitmap_bg(uint32_t* scanline_buffer, uint16_t dispcnt) {
+    if (!(dispcnt & 0x0400)) {
+        return;  // BG2 disabled
     }
-    
-    memcpy(
-        pixel_buffer.data() + (current_scanline * GBA_SCREEN_WIDTH),
-        scanline_buffer,
-        GBA_SCREEN_WIDTH * sizeof(uint32_t)
-    );
+
+    const int mode = dispcnt & 0x7;
+    const int width = mode == 5 ? 160 : 240;
+    const int height = mode == 5 ? 128 : 160;
+    // Modes 4 and 5 have two frames, selected by DISPCNT bit 4
+    const uint32_t frame = VRAM_BASE + (mode != 3 && (dispcnt & 0x10) ? 0xA000 : 0);
+
+    const int16_t pa = memory.read16(REG_BG2PA);
+    const int16_t pc = memory.read16(REG_BG2PC);
+    int32_t ref_x = affine_ref[0];
+    int32_t ref_y = affine_ref[1];
+
+    for (int x = 0; x < GBA_SCREEN_WIDTH; x++, ref_x += pa, ref_y += pc) {
+        const int map_x = ref_x >> 8;
+        const int map_y = ref_y >> 8;
+        if (map_x < 0 || map_x >= width || map_y < 0 || map_y >= height) {
+            continue;  // bitmaps never wrap around
+        }
+
+        const int pixel = map_y * width + map_x;
+        if (mode == 4) {
+            const uint8_t color_index = memory.read8(frame + pixel);
+            if (color_index != 0) {
+                scanline_buffer[x] = convert_color(memory.read16(PALETTE_RAM + color_index * 2));
+            }
+        } else {
+            scanline_buffer[x] = convert_color(memory.read16(frame + pixel * 2));
+        }
+    }
+}
+
+// The PPU works on its own copy of the reference points. It is reloaded every
+// frame and when the register is written, and advances by PB/PD on each line.
+void PPU::load_affine_references() {
+    static const uint32_t registers[4] = {REG_BG2X, REG_BG2Y, REG_BG2X + 0x10, REG_BG2Y + 0x10};
+    uint8_t reload = memory.takeAffineWrites();
+    if (current_scanline == 0) {
+        reload = 0xF;
+    }
+
+    for (int i = 0; i < 4; i++) {
+        if (reload & (1 << i)) {
+            // Sign-extend the 28-bit value
+            affine_ref[i] = static_cast<int32_t>(memory.read32(registers[i]) << 4) >> 4;
+        }
+    }
+}
+
+void PPU::step_affine_references(uint16_t dispcnt) {
+    if ((dispcnt & 0x7) == 0) {
+        return;
+    }
+    for (int i = 0; i < 2; i++) {  // BG2, BG3
+        if (dispcnt & (0x0400 << i)) {
+            const uint32_t matrix = REG_BG2PA + i * 0x10;
+            affine_ref[i * 2] += static_cast<int16_t>(memory.read16(matrix + 2));      // PB
+            affine_ref[i * 2 + 1] += static_cast<int16_t>(memory.read16(matrix + 6));  // PD
+        }
+    }
 }
 
 void PPU::render_mode3_scanline(uint32_t* scanline_buffer) {
     // In Mode 3, VRAM is treated as a 240x160 16-bit color framebuffer
     // Each pixel is a 16-bit direct color value (RGB555)
-    
-    // Calculate offset into VRAM for the current scanline
-    uint32_t vram_offset = current_scanline * GBA_SCREEN_WIDTH * 2; // 2 bytes per pixel
     
     // Debug display of first frame VRAM values
     if (debugEnabled && frame_count == 0 && current_scanline == 0) {
@@ -707,13 +731,7 @@ void PPU::render_mode3_scanline(uint32_t* scanline_buffer) {
         std::cout << std::dec << std::endl;
     }
     
-    for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
-        // Read the 16-bit color directly from VRAM
-        uint16_t color16 = memory.read16(VRAM_BASE + vram_offset + x * 2);
-        
-        // Convert GBA RGB555 to RGBA8888 for display
-        scanline_buffer[x] = convert_color(color16);
-    }
+    render_bitmap_bg(scanline_buffer, memory.read16(REG_DISPCNT));
 }
 
 void PPU::render_mode4_scanline(uint32_t* scanline_buffer) {
@@ -721,9 +739,6 @@ void PPU::render_mode4_scanline(uint32_t* scanline_buffer) {
     
     // Determine which page/framebuffer to use (bit 4 of DISPCNT)
     uint32_t frame_offset = (dispcnt & 0x10) ? 0xA000 : 0;
-    
-    // Calculate offset into VRAM for the current scanline
-    uint32_t vram_offset = current_scanline * GBA_SCREEN_WIDTH;
     
     // Debug display of first frame VRAM values - use debugger instead of direct console output
     if (current_scanline == 0 && frame_count == 0 && debugger != nullptr) {
@@ -748,31 +763,7 @@ void PPU::render_mode4_scanline(uint32_t* scanline_buffer) {
         debugger->traceBitmapData(VRAM_BASE, 16, frame_offset);
     }
     
-    // Actual rendering code - this is unchanged
-    for (int x = 0; x < GBA_SCREEN_WIDTH; x++) {
-        // Read the 8-bit palette index from VRAM
-        uint8_t palette_idx = memory.read8(VRAM_BASE + frame_offset + vram_offset + x);
-        
-        // Read the corresponding color from palette RAM
-        uint16_t color16 = memory.read16(PALETTE_RAM + palette_idx * 2);
-        
-        // Convert to RGBA8888
-        scanline_buffer[x] = convert_color(color16);
-    }
-}
-
-void PPU::render_mode5_scanline() {
-    // Fill with a purple color for testing
-    uint32_t scanline_buffer[GBA_SCREEN_WIDTH];
-    for (int i = 0; i < GBA_SCREEN_WIDTH; i++) {
-        scanline_buffer[i] = 0xFFFF00FF; // Purple color (RGBA)
-    }
-    
-    memcpy(
-        pixel_buffer.data() + (current_scanline * GBA_SCREEN_WIDTH),
-        scanline_buffer,
-        GBA_SCREEN_WIDTH * sizeof(uint32_t)
-    );
+    render_bitmap_bg(scanline_buffer, dispcnt);
 }
 
 uint32_t PPU::convert_color(uint16_t gba_color) {

@@ -29,6 +29,13 @@ class DebugTracer;
 #define REG_BG2VOFS 0x0400001A
 #define REG_BG3HOFS 0x0400001C
 #define REG_BG3VOFS 0x0400001E
+// Affine matrix and reference point of BG2; BG3's are 0x10 higher
+#define REG_BG2PA 0x04000020
+#define REG_BG2PB 0x04000022
+#define REG_BG2PC 0x04000024
+#define REG_BG2PD 0x04000026
+#define REG_BG2X 0x04000028
+#define REG_BG2Y 0x0400002C
 
 class PPU {
 public:
@@ -55,20 +62,24 @@ private:
     void dump_registers();
     
     // Rendering functions for different modes
-    void render_mode0_scanline(uint32_t* scanline_buffer, uint16_t dispcnt);
-    void render_mode1_scanline();
-    void render_mode2_scanline();
+    void render_tiled_scanline(uint32_t* scanline_buffer, uint16_t dispcnt);  // modes 0-2
     void render_mode3_scanline(uint32_t* scanline_buffer);
     void render_mode4_scanline(uint32_t* scanline_buffer);
-    void render_mode5_scanline();
+    void render_bitmap_bg(uint32_t* scanline_buffer, uint16_t dispcnt);  // modes 3-5
     
     // Background rendering functions
-     void render_text_bg(int bg_index, uint32_t* scanline_buffer, uint8_t* priority_buffer);
+    void render_text_bg(int bg_index, uint32_t* scanline_buffer);
+    void render_affine_bg(int bg_index, uint32_t* scanline_buffer);
+    void load_affine_references();
+    void step_affine_references(uint16_t dispcnt);
     
     uint32_t convert_color(uint16_t gba_color);
 
     Memory& memory;
     std::vector<uint32_t> pixel_buffer;
+
+    // Internal copies of BG2X, BG2Y, BG3X, BG3Y (8 fraction bits)
+    int32_t affine_ref[4] = {0};
 
     int cycle_count;
     int current_scanline;
