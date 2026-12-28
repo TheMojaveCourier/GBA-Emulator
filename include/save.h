@@ -3,7 +3,7 @@
 #define SAVE_H
 
 #include <cstdint>
-#include <string>
+#include <filesystem>
 #include <vector>
 
 // The cartridge's save memory, as described in GBATEK, "GBA Cart Backup":
@@ -14,7 +14,7 @@ public:
     // Picks the chip from the ID string Nintendo's libraries put in the ROM
     void detect(const std::vector<uint8_t>& rom);
     // Loads the save file next to the ROM, if any; flush() writes it back
-    void open(const std::string& romPath);
+    void open(const std::filesystem::path& romPath);
     uint8_t read(uint32_t address) const;
     void write(uint32_t address, uint8_t value);
 
@@ -34,7 +34,7 @@ private:
     Chip chip = Chip::None;
     uint32_t size = 0;
     std::vector<uint8_t> data;
-    std::string path;
+    std::filesystem::path path;
     bool dirty = false;
 
     // Flash command state
