@@ -32,6 +32,11 @@ Memory::Memory()
     }
 
     setIO16(0x130, 0x03FF);  // KEYINPUT: 0 means pressed, so no button is held
+
+    // The BIOS leaves the BG2/BG3 matrices (PA and PD) as identity
+    for (uint32_t offset : {0x020, 0x026, 0x030, 0x036}) {
+        setIO16(offset, 0x0100);
+    }
 }
 
 uint8_t* Memory::ramAt(uint32_t address) {
@@ -213,6 +218,10 @@ void Memory::writeIO16(uint32_t offset, uint16_t value) {
         case 0x006:  // VCOUNT
         case 0x130:  // KEYINPUT
             return;
+        case 0x028: case 0x02A: case 0x02C: case 0x02E:  // BG2X, BG2Y
+        case 0x038: case 0x03A: case 0x03C: case 0x03E:  // BG3X, BG3Y
+            affineWrites |= 1 << (((offset >> 4) - 2) * 2 + ((offset >> 2) & 1));
+            break;
         case 0x100: case 0x104: case 0x108: case 0x10C:  // TMxCNT_L
             timer_reload[(offset - 0x100) / 4] = value;
             return;

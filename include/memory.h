@@ -55,6 +55,14 @@ public:
     void triggerDMA(int timing);
     void raiseInterrupt(uint16_t mask);
 
+    // Affine reference points written since the last call, so the PPU can
+    // reload them. Bits 0-3 are BG2X, BG2Y, BG3X, BG3Y.
+    uint8_t takeAffineWrites() {
+        const uint8_t written = affineWrites;
+        affineWrites = 0;
+        return written;
+    }
+
     // IO register access for the emulated hardware (no write side effects)
     uint16_t io16(uint32_t offset) const;
     void setIO16(uint32_t offset, uint16_t value);
@@ -79,6 +87,7 @@ private:
     DebugTracer* debugger = nullptr;
     // Outside the BIOS, its reads return the last opcode fetched from it
     uint32_t biosLatch = 0xE129F000;  // value after startup
+    uint8_t affineWrites = 0;
 
     // Byte pointer for the RAM regions (with hardware mirroring), or nullptr
     uint8_t* ramAt(uint32_t address);
