@@ -12,7 +12,8 @@ Memory::Memory()
       paletteRam(1 * 1024),
       vram(96 * 1024),
       oam(1 * 1024),
-      rom() {
+      rom(),
+      apu(ioRegisters.data()) {
     // Minimal BIOS: only the IRQ handler, which calls the function at [0x03007FFC].
     // The word at 0x144 is what BIOS reads return after an interrupt.
     static const struct { uint32_t address, opcode; } code[] = {
@@ -37,6 +38,7 @@ Memory::Memory()
     for (uint32_t offset : {0x020, 0x026, 0x030, 0x036}) {
         setIO16(offset, 0x0100);
     }
+    setIO16(0x088, 0x0200);  // and the sound bias at its middle level
 }
 
 uint8_t* Memory::ramAt(uint32_t address) {
@@ -194,6 +196,11 @@ void Memory::raiseInterrupt(uint16_t mask) {
 }
 
 void Memory::writeIO8(uint32_t offset, uint8_t value) {
+    if (offset >= 0x060 && offset < 0x0A8) {  // the sound registers work byte by byte
+        apu.write(offset, value);
+        return;
+    }
+
     uint32_t reg = offset & ~1u;
     int shift = (offset & 1) * 8;
 
@@ -210,6 +217,12 @@ void Memory::writeIO8(uint32_t offset, uint8_t value) {
 }
 
 void Memory::writeIO16(uint32_t offset, uint16_t value) {
+    if (offset >= 0x060 && offset < 0x0A8) {
+        apu.write(offset, value & 0xFF);
+        apu.write(offset + 1, value >> 8);
+        return;
+    }
+
     switch (offset) {
         case 0x004:  // DISPSTAT: bits 0-2 are read-only status flags
             value = (value & ~0x0007) | (io16(offset) & 0x0003);
@@ -278,14 +291,29 @@ void Memory::triggerDMA(int timing) {
     }
 }
 
+void Memory::refillSoundFifos(int wanted) {
+    for (int id = 1; id <= 2; id++) {
+        uint16_t control = io16(0x0BA + id * 12);
+        if (!(control & 0x8000) || ((control >> 12) & 3) != DMA_SPECIAL) continue;
+
+        uint32_t destination = dma[id].destination;
+        if ((destination == 0x040000A0 && (wanted & 1)) ||
+            (destination == 0x040000A4 && (wanted & 2))) {
+            runDMA(id);
+        }
+    }
+}
+
 void Memory::runDMA(int id) {
     static const int direction[4] = {1, -1, 0, 1};  // increment, decrement, fixed, increment
 
     uint32_t offset = 0x0BA + id * 12;
     uint16_t control = io16(offset);
-    bool word = control & 0x0400;
+    // A sound FIFO refill moves 4 words to a fixed address, whatever the registers say
+    bool fifo = (id == 1 || id == 2) && ((control >> 12) & 3) == DMA_SPECIAL;
+    bool word = fifo || (control & 0x0400);
     uint32_t unit = word ? 4 : 2;
-    int destControl = (control >> 5) & 3;  // 3 = increment, reload on repeat
+    int destControl = fifo ? 2 : (control >> 5) & 3;  // 3 = increment, reload on repeat
 
     DMA_State& channel = dma[id];
     channel.source &= ~(unit - 1);
@@ -302,7 +330,8 @@ void Memory::runDMA(int id) {
                   << std::dec << " count=" << channel.count << "\n";
     }
 
-    for (uint32_t i = 0; i < channel.count; i++) {
+    const uint32_t count = fifo ? 4 : channel.count;
+    for (uint32_t i = 0; i < count; i++) {
         if (word) write32(channel.destination, read32(channel.source));
         else      write16(channel.destination, read16(channel.source));
         channel.source += sourceStep;
@@ -353,6 +382,11 @@ void Memory::tickTimers(int cycles) {
 
         if (overflows && (control & 0x40)) {
             raiseInterrupt(IRQ_TIMER0 << i);
+        }
+        if (i < 2) {  // timers 0 and 1 clock the sound FIFOs
+            for (uint32_t n = 0; n < overflows; n++) {
+                if (int wanted = apu.timerOverflow(i)) refillSoundFifos(wanted);
+            }
         }
     }
 }

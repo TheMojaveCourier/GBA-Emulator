@@ -3,6 +3,7 @@
 #include "cpu.h"
 #include "ppu.h"
 #include "display.h"
+#include "audio.h"
 #include "debug.h"
 #include <fstream>
 #include <vector>
@@ -39,6 +40,7 @@ int main(int argc, char* argv[]) {
         std::string debugLogFile = "debug.log";
         
         Display display;
+        Audio audio(APU::SAMPLE_RATE);
         
         Memory memory;
         memory.debugLogVRAM(true);
@@ -119,6 +121,7 @@ int main(int argc, char* argv[]) {
                 int cycles_ran = cpu.step();
                 ppu.step(cycles_ran);
                 memory.tickTimers(cycles_ran);
+                memory.sound().step(cycles_ran);
                 if (cpu.hasCrashed()) {
                     std::cerr << "[MAIN] CPU crashed; stopping emulation loop.\n";
                     return 1;
@@ -139,7 +142,9 @@ int main(int argc, char* argv[]) {
             display.update(ppu.get_pixel_buffer());
             ppu.frame_rendered();
             
-            SDL_Delay(16); // ~60 FPS instead of 10ms
+            // Playing the frame's sound also holds the emulator at 59.73 fps
+            audio.play(memory.sound().samples);
+            memory.sound().samples.clear();
         }
     }
     catch (const std::exception& e) {

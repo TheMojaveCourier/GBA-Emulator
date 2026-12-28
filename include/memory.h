@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <vector>
 #include <stdexcept>
+#include "apu.h"
 #include "debug.h"
 
 // Memory-mapped IO registers
@@ -30,6 +31,7 @@ constexpr uint16_t IRQ_DMA0   = 1 << 8;  // DMA 0-3 use bits 8-11
 constexpr int DMA_IMMEDIATE = 0;
 constexpr int DMA_VBLANK = 1;
 constexpr int DMA_HBLANK = 2;
+constexpr int DMA_SPECIAL = 3;  // sound FIFO refills on DMA 1 and 2
 
 // Forward declaration instead of including cpu.h
 class CPU;
@@ -54,6 +56,7 @@ public:
     // Run the enabled DMA channels waiting for this start timing
     void triggerDMA(int timing);
     void raiseInterrupt(uint16_t mask);
+    APU& sound() { return apu; }
 
     // Affine reference points written since the last call, so the PPU can
     // reload them. Bits 0-3 are BG2X, BG2Y, BG3X, BG3Y.
@@ -81,6 +84,7 @@ private:
     std::vector<uint8_t> vram;
     std::vector<uint8_t> oam;
     std::vector<uint8_t> rom;
+    APU apu;  // keeps its registers in ioRegisters, so it is declared after it
     bool debugDISPCNT = false;
     bool debugVRAM = false;
     bool debugEnabled = false;
@@ -100,6 +104,7 @@ private:
     uint32_t dmaAddress(int id, bool destination) const;
     uint32_t dmaCount(int id) const;
     void runDMA(int id);
+    void refillSoundFifos(int wanted);  // bit 0 = FIFO A, bit 1 = FIFO B
 
     // Timers: the live counter is kept in the TMxCNT_L IO register
     uint16_t timer_reload[4] = {0};

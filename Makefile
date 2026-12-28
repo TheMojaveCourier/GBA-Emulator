@@ -10,12 +10,14 @@ OBJDIR = obj
 # List sources in compilation order to ensure core dependencies are built first
 SOURCES = \
     $(SRCDIR)/memory.cpp \
+    $(SRCDIR)/apu.cpp \
     $(SRCDIR)/debug.cpp \
     $(SRCDIR)/cpu_debug.cpp \
     $(SRCDIR)/cpu.cpp \
     $(SRCDIR)/bios.cpp \
     $(SRCDIR)/ppu.cpp \
     $(SRCDIR)/display.cpp \
+    $(SRCDIR)/audio.cpp \
     $(SRCDIR)/main.cpp
 
 OBJECTS = $(SOURCES:$(SRCDIR)/%.cpp=$(OBJDIR)/%.o)

@@ -89,6 +89,11 @@ void CPU::handleSWI(uint8_t swiNumber) {
         case 0x15: case 0x16: case 0x17: case 0x18:
             decompress(swiNumber);
             break;
+        case 0x19: {  // SoundBias: level 0x200, or 0 to save power
+            const uint16_t upper = readMemory16(0x04000088) & 0xC000;
+            writeMemory16(0x04000088, upper | (getRegister(0) ? 0x200 : 0));
+            break;
+        }
         case 0x1F: {  // MidiKey2Freq
             const uint32_t frequency = readMemory32(getRegister(0) + 4);
             const float steps = 180.f - getRegister(1) - getRegister(2) / 256.f;
@@ -100,8 +105,8 @@ void CPU::handleSWI(uint8_t swiNumber) {
             branchTaken = true;
             break;
         default:
-            // The sound driver functions (0x19-0x2A) do nothing: there is no sound yet
-            if (swiNumber < 0x19 || swiNumber > 0x2A) {
+            // The BIOS sound driver (0x1A-0x2A) does nothing: games bring their own
+            if (swiNumber < 0x1A || swiNumber > 0x2A) {
                 std::cout << "[SWI] Unhandled SWI number: " << static_cast<int>(swiNumber) << std::endl;
             }
             break;
