@@ -1,6 +1,6 @@
 # GBA-Emulator
 ## W.I.P. Can run ROMS with sound and basic input
-It can now run regular gba roms. It requires a `.gba` rom to function. SDL2 dev library is required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba` and `shades.gba` ROMs from the jsmolka/gba-tests repo pass.
+It can now run regular gba roms. It requires a `.gba` rom to function. SDL2 dev library is required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba`, `shades.gba`, `sram.gba`, `flash64.gba`, `flash128.gba` and `none.gba` ROMs from the jsmolka/gba-tests repo pass.
 
 Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed.
 
@@ -8,7 +8,7 @@ Sound is emulated: the four Game Boy channels and both DMA sample channels, at 3
 
 All video modes (0-5) are rendered, including the rotated/scaled backgrounds, sprites (every shape and size, rotation/scaling, priorities), windows and color blending. Mosaic and the sprite-per-line limit are not emulated.
 
-Cartridge saving is not emulated yet.
+SRAM and Flash (64K and 128K) cartridge saves are emulated. The type comes from the ID string in the ROM, and the save is kept next to the ROM as a raw `.sav` file (`game.gba` → `game.sav`), the same format mGBA uses. It is written once a second when changed, and on quit. EEPROM saves are not emulated yet, so games that use them cannot save.
 
 ## Controls
 The keys are fixed and follow their positions on a QWERTY keyboard, so the keyboard language does not matter.

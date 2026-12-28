@@ -4,6 +4,16 @@
 #include <stdexcept>
 #include <iomanip>
 
+namespace {
+
+// Save memory, at 0x0E000000-0x0FFFFFFF. Its bus is 8 bits wide, so wider
+// accesses use only the byte at the unaligned address.
+bool isSaveAddress(uint32_t address) {
+    return (address & 0x0E000000) == 0x0E000000;
+}
+
+}  // namespace
+
 Memory::Memory()
     : bios(16 * 1024),
       wramOnboard(256 * 1024),  // Fixed size (256KB)
@@ -74,11 +84,13 @@ uint8_t Memory::read8(uint32_t address) {
     if (address < 0x4000) {
         return (biosLatch >> ((address & 3) * 8)) & 0xFF;
     }
+    if (isSaveAddress(address)) return saveMemory.read(address);
     const uint8_t* p = readable(address, 1);
     return p ? p[0] : 0;
 }
 
 uint16_t Memory::read16(uint32_t address) {
+    if (isSaveAddress(address)) return saveMemory.read(address) * 0x0101;
     address &= 0x0FFFFFFE;
     if (address < 0x4000) {
         return (biosLatch >> ((address & 2) * 8)) & 0xFFFF;
@@ -88,6 +100,7 @@ uint16_t Memory::read16(uint32_t address) {
 }
 
 uint32_t Memory::read32(uint32_t address) {
+    if (isSaveAddress(address)) return saveMemory.read(address) * 0x01010101u;
     address &= 0x0FFFFFFC;
     if (address < 0x4000) {
         return biosLatch;
@@ -133,11 +146,19 @@ void Memory::write8(uint32_t address, uint8_t value) {
             }
             break;
         }
+        case 0x0E:
+        case 0x0F:
+            saveMemory.write(address, value);
+            break;
         // ROM is read-only and OAM ignores 8-bit writes
     }
 }
 
 void Memory::write16(uint32_t address, uint16_t value) {
+    if (isSaveAddress(address)) {
+        saveMemory.write(address, value >> (8 * (address & 1)));
+        return;
+    }
     address &= 0x0FFFFFFE;  // halfword accesses are force-aligned
 
     if (debugger) {
@@ -163,6 +184,10 @@ void Memory::write16(uint32_t address, uint16_t value) {
 }
 
 void Memory::write32(uint32_t address, uint32_t value) {
+    if (isSaveAddress(address)) {
+        saveMemory.write(address, value >> (8 * (address & 3)));
+        return;
+    }
     // STR ignores address bits 0-1 and stores the data unrotated (only loads rotate)
     address &= 0x0FFFFFFC;
 
@@ -398,6 +423,7 @@ void Memory::loadRom(const std::vector<uint8_t>& romData) {
 
     rom = romData;
     rom.resize((rom.size() + 3) & ~size_t(3), 0);  // keeps aligned reads in bounds
+    saveMemory.detect(rom);
 
     if (debugEnabled) {
         std::cout << "ROM loaded. Size: " << romData.size() << " bytes" << std::endl;

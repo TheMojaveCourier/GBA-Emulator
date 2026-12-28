@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include "apu.h"
 #include "debug.h"
+#include "save.h"
 
 // Memory-mapped IO registers
 constexpr uint32_t REG_DISPCNT  = 0x04000000;  // Display control
@@ -57,6 +58,7 @@ public:
     void triggerDMA(int timing);
     void raiseInterrupt(uint16_t mask);
     APU& sound() { return apu; }
+    SaveMemory& save() { return saveMemory; }
 
     // Affine reference points written since the last call, so the PPU can
     // reload them. Bits 0-3 are BG2X, BG2Y, BG3X, BG3Y.
@@ -85,6 +87,7 @@ private:
     std::vector<uint8_t> oam;
     std::vector<uint8_t> rom;
     APU apu;  // keeps its registers in ioRegisters, so it is declared after it
+    SaveMemory saveMemory;
     bool debugDISPCNT = false;
     bool debugVRAM = false;
     bool debugEnabled = false;

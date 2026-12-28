@@ -11,6 +11,7 @@ OBJDIR = obj
 SOURCES = \
     $(SRCDIR)/memory.cpp \
     $(SRCDIR)/apu.cpp \
+    $(SRCDIR)/save.cpp \
     $(SRCDIR)/debug.cpp \
     $(SRCDIR)/cpu_debug.cpp \
     $(SRCDIR)/cpu.cpp \
