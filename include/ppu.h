@@ -15,6 +15,7 @@ class DebugTracer;
 // Memory addresses
 #define VRAM_BASE 0x06000000
 #define PALETTE_RAM 0x05000000
+#define OAM_BASE 0x07000000
 
 // IO registers
 #define REG_BG0CNT 0x04000008
@@ -36,6 +37,14 @@ class DebugTracer;
 #define REG_BG2PD 0x04000026
 #define REG_BG2X 0x04000028
 #define REG_BG2Y 0x0400002C
+// Windows and color effects; WIN1's bounds are 2 above WIN0's
+#define REG_WIN0H 0x04000040
+#define REG_WIN0V 0x04000044
+#define REG_WININ 0x04000048
+#define REG_WINOUT 0x0400004A
+#define REG_BLDCNT 0x04000050
+#define REG_BLDALPHA 0x04000052
+#define REG_BLDY 0x04000054
 
 class PPU {
 public:
@@ -58,18 +67,19 @@ private:
     void start_hblank();
     void next_scanline();
     void render_scanline();
-    void render_sprites_scanline(uint32_t* scanline_buffer, int line);
+    void render_sprites_scanline(uint16_t dispcnt);
+    void compose_scanline(uint16_t dispcnt, uint32_t* scanline_buffer);
     void dump_registers();
     
     // Rendering functions for different modes
-    void render_tiled_scanline(uint32_t* scanline_buffer, uint16_t dispcnt);  // modes 0-2
-    void render_mode3_scanline(uint32_t* scanline_buffer);
-    void render_mode4_scanline(uint32_t* scanline_buffer);
-    void render_bitmap_bg(uint32_t* scanline_buffer, uint16_t dispcnt);  // modes 3-5
+    void render_tiled_scanline(uint16_t dispcnt);  // modes 0-2
+    void render_mode3_scanline();
+    void render_mode4_scanline();
+    void render_bitmap_bg(uint16_t dispcnt);  // modes 3-5
     
     // Background rendering functions
-    void render_text_bg(int bg_index, uint32_t* scanline_buffer);
-    void render_affine_bg(int bg_index, uint32_t* scanline_buffer);
+    void render_text_bg(int bg_index);
+    void render_affine_bg(int bg_index);
     void load_affine_references();
     void step_affine_references(uint16_t dispcnt);
     
@@ -77,6 +87,18 @@ private:
 
     Memory& memory;
     std::vector<uint32_t> pixel_buffer;
+
+    // Each layer is drawn into its own line, then they are composed into the
+    // picture. Colors use bits 0-14, so NO_PIXEL marks transparency.
+    static constexpr uint16_t NO_PIXEL = 0x8000;
+    struct ObjPixel {
+        uint16_t color;
+        uint8_t priority;
+        bool semi_transparent;
+    };
+    uint16_t bg_line[4][GBA_SCREEN_WIDTH];
+    ObjPixel obj_line[GBA_SCREEN_WIDTH];
+    bool obj_window[GBA_SCREEN_WIDTH];
 
     // Internal copies of BG2X, BG2Y, BG3X, BG3Y (8 fraction bits)
     int32_t affine_ref[4] = {0};
