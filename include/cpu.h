@@ -47,7 +47,7 @@ public:
     void setDebugger(DebugTracer* tracer);
     void enableLegacyDebug(bool enable) { legacyDebugEnabled = enable; }
     bool isLegacyDebugEnabled() const { return legacyDebugEnabled; }
-    bool isHalted() const { return halted; }
+    bool hasCrashed() const { return crashed; }
 
     // Inlined for efficiency
     bool isThumbMode() const { return (cpsr & T_BIT) != 0; }
@@ -73,8 +73,9 @@ private:
 
     uint32_t cpsr;        // Current PSR
 
-    bool ime;             // Interrupt Master Enable flag
-    bool halted;
+    bool halted;          // waiting for an interrupt
+    bool crashed;         // hit something the emulator cannot execute
+    uint32_t intrWaitAddress;  // SWI that is waiting in IntrWait, or 0
     Memory& memory;
     
     // --- Private Core Helpers ---
@@ -83,7 +84,19 @@ private:
     void setSpsr(uint32_t value);
     void switchMode(CpuMode newMode);
     bool checkCondition(uint32_t condition) const;
+
+    // --- BIOS functions (bios.cpp) ---
+    void handleSWI(uint8_t swiNumber);
+    void softReset();
+    void registerRamReset(uint32_t flags);
+    void intrWait(bool discardOld, uint16_t flags);
+    void divide(int32_t numerator, int32_t denominator);
     uint32_t sqrt(uint32_t value);
+    void cpuSet(bool fast);
+    void bgAffineSet();
+    void objAffineSet();
+    void bitUnPack();
+    void decompress(uint8_t swiNumber);
 
     // --- Operations shared by ARM and Thumb ---
     uint32_t loadWord(uint32_t address);
@@ -116,7 +129,6 @@ private:
     void handleBranchExchange(uint32_t opcode);
     void handleMsr(uint32_t opcode);
     void handleMrs(uint32_t opcode);
-    void handleSWI(uint8_t swiNumber);
     void handleBlockDataTransfer(uint32_t opcode);
     void handleMultiply(uint32_t opcode);
     void handleMultiplyLong(uint32_t opcode);

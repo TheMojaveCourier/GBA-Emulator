@@ -48,6 +48,8 @@ public:
     void triggerDiagnostics();
 
 private:
+    void start_hblank();
+    void next_scanline();
     void render_scanline();
     void render_sprites_scanline(uint32_t* scanline_buffer, int line);
     void dump_registers();
@@ -70,11 +72,13 @@ private:
 
     int cycle_count;
     int current_scanline;
+    bool in_hblank = false;
     bool frame_ready_flag;
     bool debug_enabled;
     int frame_count = 0;
 
     static const int CYCLES_PER_SCANLINE = 1232;
+    static const int HBLANK_FLAG_CYCLE = 1006;  // DISPSTAT reports HBlank from here
     static const int HBLANK_CYCLES = 272;
     static const int SCANLINE_CYCLES = 960; // H-Draw
     static const int VISIBLE_HEIGHT = 160;

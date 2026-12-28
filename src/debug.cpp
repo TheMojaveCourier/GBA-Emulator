@@ -40,6 +40,8 @@ std::string DebugTracer::getCurrentDateTime() const {
 }
 
 void DebugTracer::tracePaletteWrite(uint32_t address, uint16_t value) {
+    if (traceLevel < VERBOSE) return;
+
     std::stringstream ss;
     ss << "PALETTE WRITE: 0x" << std::hex << address << " = 0x" << value 
        << " RGB=(" << (value & 0x1F) << "," 
