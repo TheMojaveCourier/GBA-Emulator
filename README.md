@@ -6,7 +6,22 @@ Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS 
 
 All video modes (0-5) are rendered, including the rotated/scaled backgrounds, sprites (every shape and size, rotation/scaling, priorities), windows and color blending. Mosaic and the sprite-per-line limit are not emulated.
 
-There is no keyboard input or cartridge saving yet.
+Cartridge saving is not emulated yet.
+
+## Controls
+The keys are fixed and follow their positions on a QWERTY keyboard, so the keyboard language does not matter.
+
+| GBA | Keyboard |
+| --- | --- |
+| D-pad | Arrow keys |
+| A | `Z` |
+| B | `X` |
+| L | `A` |
+| R | `D` |
+| Start | `Enter` |
+| Select | `Shift` |
+
+The keypad interrupt is not emulated.
 
 ## To compile simply use the make file
 ```

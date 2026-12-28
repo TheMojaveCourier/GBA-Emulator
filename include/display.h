@@ -16,6 +16,8 @@ public:
     void update(const uint32_t* pixel_buffer);
     bool should_close() const;
     void handle_events();
+    // GBA buttons held on the keyboard, in KEYINPUT bit order (1 = held)
+    uint16_t pressed_keys() const;
     void setDebugEnabled(bool enable) { debugEnabled = enable; }
     bool checkDebugToggle() {
         bool result = debug_toggle_requested;
