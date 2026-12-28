@@ -108,6 +108,7 @@ int main(int argc, char* argv[]) {
                 
         while (!display.should_close()) {
             display.handle_events();
+            memory.setIO16(0x130, 0x03FF & ~display.pressed_keys());  // KEYINPUT: 0 = held
             
             // Check if debug toggle was requested
             if (display.checkDebugToggle()) {

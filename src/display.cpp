@@ -81,6 +81,33 @@ void Display::handle_events() {
     }
 }
 
+uint16_t Display::pressed_keys() const {
+    // Scancodes are physical key positions, so the keyboard language does not matter
+    static const struct { SDL_Scancode key; uint16_t button; } bindings[] = {
+        {SDL_SCANCODE_Z,        0x001},  // A
+        {SDL_SCANCODE_X,        0x002},  // B
+        {SDL_SCANCODE_LSHIFT,   0x004},  // Select
+        {SDL_SCANCODE_RSHIFT,   0x004},
+        {SDL_SCANCODE_RETURN,   0x008},  // Start
+        {SDL_SCANCODE_KP_ENTER, 0x008},
+        {SDL_SCANCODE_RIGHT,    0x010},
+        {SDL_SCANCODE_LEFT,     0x020},
+        {SDL_SCANCODE_UP,       0x040},
+        {SDL_SCANCODE_DOWN,     0x080},
+        {SDL_SCANCODE_D,        0x100},  // R
+        {SDL_SCANCODE_A,        0x200},  // L
+    };
+    const Uint8* state = SDL_GetKeyboardState(nullptr);
+    uint16_t pressed = 0;
+    for (const auto& binding : bindings) {
+        if (state[binding.key]) pressed |= binding.button;
+    }
+    // A real D-pad cannot hold opposite directions; like mGBA, report neither
+    if ((pressed & 0x030) == 0x030) pressed &= ~0x030;
+    if ((pressed & 0x0C0) == 0x0C0) pressed &= ~0x0C0;
+    return pressed;
+}
+
 bool Display::should_close() const {
     return quit;
 }
