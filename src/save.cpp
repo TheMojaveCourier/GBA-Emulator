@@ -14,7 +14,7 @@ void SaveMemory::detect(const std::vector<uint8_t>& rom) {
         {"FLASH_V", Chip::Flash, 64 * 1024},
         {"FLASH512_V", Chip::Flash, 64 * 1024},
         {"FLASH1M_V", Chip::Flash, 128 * 1024},
-        {"EEPROM_V", Chip::None, 0},
+        {"EEPROM_V", Chip::Eeprom, 512},  // grows to 8K if the game asks for that
     };
 
     // The strings are word aligned
@@ -26,9 +26,8 @@ void SaveMemory::detect(const std::vector<uint8_t>& rom) {
             chip = type.chip;
             size = type.size;
             data.assign(size, 0xFF);  // a new chip reads as erased
-            if (chip == Chip::None) {
-                std::cerr << "[SAVE] EEPROM saves are not emulated" << std::endl;
-            }
+            // A 32MB ROM leaves the EEPROM only its last 256 bytes
+            eepromStart = rom.size() > 0x1000000 ? 0x0DFFFF00 : 0x0D000000;
             return;
         }
     }
@@ -53,8 +52,8 @@ void SaveMemory::open(const std::string& romPath) {
 }
 
 uint8_t SaveMemory::read(uint32_t address) const {
-    if (chip == Chip::None) return 0xFF;
     if (chip == Chip::Sram) return data[address & 0x7FFF];  // mirrored every 32K
+    if (chip != Chip::Flash) return 0xFF;
 
     const uint32_t offset = address & 0xFFFF;
     if (command == 0x90 && offset < 2) {
@@ -103,6 +102,41 @@ void SaveMemory::writeFlash(uint32_t offset, uint8_t value) {
             }
         }
     }
+}
+
+// "11", block number, "0" asks for a block; "10", block number, 64 data bits,
+// "0" writes one. The block number has 6 bits on a 512 byte chip, 14 on 8K.
+void SaveMemory::sendEepromCommand(const std::vector<uint8_t>& bits) {
+    if (bits.size() < 2 || !bits[0]) return;
+    const bool reading = bits[1];
+    const size_t otherBits = reading ? 3 : 67;
+    if (bits.size() != otherBits + 6 && bits.size() != otherBits + 14) return;
+    const size_t addressBits = bits.size() - otherBits;
+
+    uint32_t block = 0;
+    for (size_t i = 0; i < addressBits; i++) block = (block << 1) | bits[2 + i];
+    block &= 0x3FF;  // the 8K chip ignores the top 4 bits
+    if (addressBits == 14 && data.size() < 8 * 1024) data.resize(8 * 1024, 0xFF);
+
+    if (reading) {
+        readBlock = block;
+        readBits = 68;
+        return;
+    }
+    uint8_t* bytes = &data[block * 8];
+    std::fill_n(bytes, 8, 0);
+    for (int i = 0; i < 64; i++) bytes[i / 8] |= bits[2 + addressBits + i] << (7 - i % 8);
+    dirty = true;
+    readBits = 0;
+}
+
+// After a read command: 4 bits to ignore, then the block, highest bit first.
+// Otherwise the chip says it is ready. Writes are instant here, so never busy.
+uint16_t SaveMemory::readEepromBit() {
+    if (readBits == 0) return 1;
+    if (--readBits >= 64) return 0;
+    const int i = 63 - readBits;
+    return (data[readBlock * 8 + i / 8] >> (7 - i % 8)) & 1;
 }
 
 void SaveMemory::flush() {

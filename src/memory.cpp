@@ -92,6 +92,7 @@ uint8_t Memory::read8(uint32_t address) {
 uint16_t Memory::read16(uint32_t address) {
     if (isSaveAddress(address)) return saveMemory.read(address) * 0x0101;
     address &= 0x0FFFFFFE;
+    if (saveMemory.isEeprom(address)) return saveMemory.readEepromBit();
     if (address < 0x4000) {
         return (biosLatch >> ((address & 2) * 8)) & 0xFFFF;
     }
@@ -356,12 +357,17 @@ void Memory::runDMA(int id) {
     }
 
     const uint32_t count = fifo ? 4 : channel.count;
+    // The EEPROM needs the whole transfer: its length gives the address width
+    const bool toEeprom = saveMemory.isEeprom(channel.destination);
+    std::vector<uint8_t> eepromBits;
     for (uint32_t i = 0; i < count; i++) {
-        if (word) write32(channel.destination, read32(channel.source));
-        else      write16(channel.destination, read16(channel.source));
+        if (toEeprom)  eepromBits.push_back(read16(channel.source) & 1);
+        else if (word) write32(channel.destination, read32(channel.source));
+        else           write16(channel.destination, read16(channel.source));
         channel.source += sourceStep;
         channel.destination += destStep;
     }
+    if (toEeprom) saveMemory.sendEepromCommand(eepromBits);
 
     // Repeating VBlank/HBlank transfers stay enabled for the next trigger
     if ((control & 0x0200) && ((control >> 12) & 3) != DMA_IMMEDIATE) {
