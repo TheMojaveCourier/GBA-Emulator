@@ -1,8 +1,10 @@
 # GBA-Emulator
-## W.I.P. Can run ROMS, no sound and basic input
-It can now run regular gba roms but there is still a slowdown. Sound also still isn't working It requires a `.gba` rom to function. SDL2 dev library is required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba` and `shades.gba` ROMs from the jsmolka/gba-tests repo pass.
+## W.I.P. Can run ROMS with sound and basic input
+It can now run regular gba roms. It requires a `.gba` rom to function. SDL2 dev library is required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba` and `shades.gba` ROMs from the jsmolka/gba-tests repo pass.
 
-Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed. The sound BIOS functions do nothing.
+Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed.
+
+Sound is emulated: the four Game Boy channels and both DMA sample channels, at 32768 Hz. It also sets the emulator's speed (59.73 fps); without a sound device a timer does. Of the BIOS sound functions only `SoundBias` is implemented, not the built-in sound driver.
 
 All video modes (0-5) are rendered, including the rotated/scaled backgrounds, sprites (every shape and size, rotation/scaling, priorities), windows and color blending. Mosaic and the sprite-per-line limit are not emulated.
 
