@@ -1,6 +1,6 @@
 # GBA-Emulator
-## W.I.P. Loads ROMS to memory and can now run a basic execution loop. 
-Basic display capabilities, working on adding display from rom file instead from debug code. Use `Alt+r` to change back to the debug display. It requires a `.gba` rom to function. SDL2 dev library is required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba` and `shades.gba` ROMs from the jsmolka/gba-tests repo pass.
+## W.I.P. Can run ROMS, no sound and basic input
+It can now run regular gba roms but there is still a slowdown. Sound also still isn't working It requires a `.gba` rom to function. SDL2 dev library is required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba` and `shades.gba` ROMs from the jsmolka/gba-tests repo pass.
 
 Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed. The sound BIOS functions do nothing.
 
