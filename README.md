@@ -47,7 +47,9 @@ make install
 `make install` adds the emulator to the applications menu and puts an icon on the desktop; `make uninstall` removes them. GNOME (Fedora's default) shows no desktop icons: open **GBA Emulator** from Activities instead. The Load ROM window needs `zenity` or `kdialog`.
 
 ### Windows 10/11
-Install [MSYS2](https://www.msys2.org), then in its **UCRT64** terminal:
+Open the newest successful run of [Windows build](https://github.com/TheMojaveCourier/GBA-Emulator/actions/workflows/windows.yml?query=branch%3Amain) while signed in to GitHub, download `gba_emulator.exe` under **Artifacts** and double-click it. It needs no DLLs or other files. It is not signed, so Windows may warn the first time: **More info** → **Run anyway**. Downloads expire after 90 days; **Run workflow** on that page builds a new one.
+
+To build it yourself instead, install [MSYS2](https://www.msys2.org), then in its **UCRT64** terminal:
 ```
 pacman -Syu
 pacman -S --needed git make mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-sdl2-compat
@@ -55,7 +57,6 @@ git clone https://github.com/TheMojaveCourier/GBA-Emulator
 cd GBA-Emulator
 make
 ```
-`gba_emulator.exe` needs no DLLs beside it, so it can be copied anywhere and double-clicked.
 
 ## Run Debug Logging:      
 `debug.log` is only written with `--debug=minimal` (or a higher level), `--debug-console` or `--log-file`. The Windows build opens no console; redirect its output to read it: `./gba_emulator.exe game.gba --debug-console > out.txt 2>&1`
