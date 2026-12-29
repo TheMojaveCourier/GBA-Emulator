@@ -1,11 +1,7 @@
 CXX = g++
 SDL2_CONFIG ?= sdl2-config
+# Dear ImGui (the menus), copied from its v1.93.1 release
 IMGUI = third_party/imgui
-
-# Dear ImGui (the menus) is a git submodule; fetch it if the clone left it out
-ifeq ($(wildcard $(IMGUI)/imgui.cpp),)
-$(shell git submodule update --init $(IMGUI) 1>&2)
-endif
 
 # Add SDL2 flags. -MMD notes the headers each file uses, so changing one rebuilds it
 CXXFLAGS = -std=c++17 -Wall -g -O2 `$(SDL2_CONFIG) --cflags` -Iinclude -I$(IMGUI) -I$(IMGUI)/backends -MMD -MP

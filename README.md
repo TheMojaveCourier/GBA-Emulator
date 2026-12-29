@@ -31,11 +31,16 @@ The keys are fixed and follow their positions on a QWERTY keyboard, so the keybo
 The keypad interrupt is not emulated.
 
 ## To compile simply use the make file
-The menus use [Dear ImGui](https://github.com/ocornut/imgui), a git submodule that `make` fetches if it is missing.
+The menus use [Dear ImGui](https://github.com/ocornut/imgui), included in `third_party/imgui`.
 
 ### Linux
+Install the tools (Fedora, or Ubuntu/Debian):
 ```
+sudo dnf install gcc-c++ make git SDL2-devel zenity
 sudo apt install build-essential git libsdl2-dev zenity
+```
+then build:
+```
 make
 make install
 ```
