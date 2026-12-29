@@ -1,5 +1,5 @@
 # GBA-Emulator
-## W.I.P. Can run ROMS with sound, keyboard and controller input
+## W.I.P. Can run ROMS with sound, keyboard and controller input, and savestates
 It can now run regular gba roms. It requires a `.gba` rom to function. SDL2 and a C++17 compiler are required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba`, `shades.gba`, `sram.gba`, `flash64.gba`, `flash128.gba` and `none.gba` ROMs from the jsmolka/gba-tests repo pass.
 
 Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed.
@@ -11,12 +11,29 @@ All video modes (0-5) are rendered, including the rotated/scaled backgrounds, sp
 SRAM, Flash (64K and 128K) and EEPROM (512 bytes and 8K) cartridge saves are emulated. The type comes from the ID string in the ROM (the EEPROM size from how the game accesses it), and the save is kept next to the ROM as a raw `.sav` file (`game.gba` → `game.sav`). It is written once a second when changed, and on quit.
 
 ## Running
-Double-click the emulator (on Linux, its icon after `make install`) and pick a game with **File → Load ROM...** (`Ctrl+O`). The window can be resized or maximized; the picture keeps its 3:2 shape. **File → Exit** quits.
+Double-click the emulator (on Linux, its icon after `make install`) and pick a game with **File → Load ROM...** (`Ctrl+O`). The window can be resized or maximized; the picture keeps its 3:2 shape. **Settings → Fullscreen** or `F11` switches fullscreen (`Esc` leaves it); the menu bar then shows when the mouse moves. **File → Exit** quits.
 
 A ROM can still be given on the command line: `./gba_emulator game.gba`
 
+## Emulation
+The **Emulation** menu and its hotkeys:
+
+| Action | Hotkey |
+| --- | --- |
+| Pause | `Ctrl+P` |
+| Fast forward | hold `Tab` |
+| Rewind | hold `` ` `` (backtick) |
+| Stop (close the game) | `Ctrl+W` |
+| Save state | `F5` |
+| Load state | `F9` |
+| Next state slot | `F1` |
+
+Fast forward runs as fast as the computer can, without sound. Rewind goes back up to 30 seconds. Picked from the menu, either stays on until picked again.
+
+There are 9 savestate slots, kept next to the ROM as `game.state1` to `game.state9`. Only this emulator can read them, with the same ROM. Loading a state does not roll back the game's own save (as in mGBA), and rewinding leaves the `.sav` file as it was until the game saves again.
+
 ## Controls
-**Settings → Controls...** opens a window that names the connected controller and rebinds any GBA button: click a binding, then press the new key or controller button (`Esc` cancels). The game is paused while the window is open. Changes are saved at once, to `~/.local/share/GBA Emulator/controls.txt` on Linux and `%APPDATA%\GBA Emulator\controls.txt` on Windows.
+**Settings → Controls...** opens a window that names the connected controller and rebinds any GBA button, fast forward and rewind: click a binding, then press the new key or controller button (`Esc` cancels). The game is paused while the window is open. Changes are saved at once, to `~/.local/share/GBA Emulator/controls.txt` on Linux and `%APPDATA%\GBA Emulator\controls.txt` on Windows.
 
 The defaults:
 
@@ -29,6 +46,10 @@ The defaults:
 | R | `D` | RB |
 | Start | `Enter` | Menu |
 | Select | `Shift` | View |
+| Fast forward | `Tab` | none |
+| Rewind | `` ` `` | none |
+
+`F1`, `F5`, `F9` and `F11` cannot be bound.
 
 Keys follow their positions on a QWERTY keyboard, so the keyboard language does not matter. The controller defaults are mGBA's. Keyboard and controller work at the same time. The keypad interrupt is not emulated.
 

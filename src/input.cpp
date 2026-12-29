@@ -6,10 +6,19 @@
 
 namespace {
 
-const char* const NAMES[GBA_BUTTONS] = {"A", "B", "Select", "Start", "Right", "Left", "Up", "Down", "R", "L"};
+// Names in the settings file, which cannot contain spaces
+const char* const NAMES[INPUT_BUTTONS] = {"A",  "B",    "Select", "Start", "Right", "Left",
+                                          "Up", "Down", "R",      "L",     "FastForward", "Rewind"};
 
 // How far a stick or trigger has to move to count as pressed (mGBA's value)
 const int PRESS_THRESHOLD = 0x4000;
+
+// Gives a key or controller input to a button, taking it from any other
+template <typename Bindings, typename Code>
+void assign(Bindings& bindings, int button, const Code& code) {
+    for (auto& list : bindings) list.erase(std::remove(list.begin(), list.end(), code), list.end());
+    bindings[button].push_back(code);
+}
 
 bool isHeld(SDL_GameController* controller, const PadInput& input) {
     if (input.button != SDL_CONTROLLER_BUTTON_INVALID) {
@@ -86,7 +95,8 @@ Input::~Input() {
 }
 
 // The keys are physical positions (scancodes), so the keyboard language does not
-// matter. The controller bindings are mGBA's defaults.
+// matter. The controller bindings are mGBA's defaults, and so are Tab to fast
+// forward and ` to rewind; a controller has no button for those until given one.
 void Input::useDefaults() {
     keys = {{{SDL_SCANCODE_Z},
              {SDL_SCANCODE_X},
@@ -97,7 +107,9 @@ void Input::useDefaults() {
              {SDL_SCANCODE_UP},
              {SDL_SCANCODE_DOWN},
              {SDL_SCANCODE_D},
-             {SDL_SCANCODE_A}}};
+             {SDL_SCANCODE_A},
+             {SDL_SCANCODE_TAB},
+             {SDL_SCANCODE_GRAVE}}};
     const SDL_GameControllerButton buttons[GBA_BUTTONS] = {
         SDL_CONTROLLER_BUTTON_A,          SDL_CONTROLLER_BUTTON_B,
         SDL_CONTROLLER_BUTTON_BACK,       SDL_CONTROLLER_BUTTON_START,
@@ -105,6 +117,8 @@ void Input::useDefaults() {
         SDL_CONTROLLER_BUTTON_DPAD_UP,    SDL_CONTROLLER_BUTTON_DPAD_DOWN,
         SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, SDL_CONTROLLER_BUTTON_LEFTSHOULDER};
     for (int i = 0; i < GBA_BUTTONS; i++) pad[i] = {{buttons[i]}};
+    pad[FAST_FORWARD].clear();
+    pad[REWIND].clear();
     left_stick = true;
 }
 
@@ -127,14 +141,14 @@ void Input::load() {
             keys[button].clear();
             int code;
             while (words >> code) {
-                if (code > 0 && code < SDL_NUM_SCANCODES) keys[button].push_back(static_cast<SDL_Scancode>(code));
+                if (code > 0 && code < SDL_NUM_SCANCODES) assign(keys, button, static_cast<SDL_Scancode>(code));
             }
         } else if (kind == "pad") {
             pad[button].clear();
             std::string code;
             while (words >> code) {
                 PadInput input;
-                if (parsePad(code, input)) pad[button].push_back(input);
+                if (parsePad(code, input)) assign(pad, button, input);
             }
         }
     }
@@ -144,7 +158,7 @@ void Input::save() const {
     if (file.empty()) return;
     std::ofstream out(file);
     out << "left-stick " << (left_stick ? "on" : "off") << '\n';
-    for (int i = 0; i < GBA_BUTTONS; i++) {
+    for (int i = 0; i < INPUT_BUTTONS; i++) {
         out << "key " << NAMES[i];
         for (SDL_Scancode key : keys[i]) out << ' ' << static_cast<int>(key);
         out << "\npad " << NAMES[i];
@@ -180,7 +194,7 @@ void Input::handleEvent(const SDL_Event& event) {
 uint16_t Input::pressed() const {
     const Uint8* keyboard = SDL_GetKeyboardState(nullptr);
     uint16_t held = 0;
-    for (int i = 0; i < GBA_BUTTONS; i++) {
+    for (int i = 0; i < INPUT_BUTTONS; i++) {
         for (SDL_Scancode key : keys[i]) {
             if (keyboard[key]) held |= 1 << i;
         }
@@ -218,13 +232,14 @@ std::string Input::controllerNames() const {
 }
 
 const char* Input::buttonName(int button) {
-    return NAMES[button];
+    return button == FAST_FORWARD ? "Fast forward" : NAMES[button];
 }
 
 std::string Input::keyNames(int button) const {
     std::string names;
     for (SDL_Scancode key : keys[button]) {
-        std::string name = SDL_GetScancodeName(key);
+        // A lone ` is barely visible
+        std::string name = key == SDL_SCANCODE_GRAVE ? "Backtick" : SDL_GetScancodeName(key);
         // '#' would be read as part of the menu's widget ID
         if (name.empty() || name.find('#') != std::string::npos) name = "Key " + std::to_string(key);
         names += (names.empty() ? "" : ", ") + name;
@@ -239,14 +254,14 @@ std::string Input::padNames(int button) const {
 }
 
 void Input::bindKey(int button, SDL_Scancode key) {
-    for (auto& list : keys) list.erase(std::remove(list.begin(), list.end(), key), list.end());
-    keys[button] = {key};
+    keys[button].clear();
+    assign(keys, button, key);
     save();
 }
 
 void Input::bindPad(int button, const PadInput& input) {
-    for (auto& list : pad) list.erase(std::remove(list.begin(), list.end(), input), list.end());
-    pad[button] = {input};
+    pad[button].clear();
+    assign(pad, button, input);
     save();
 }
 

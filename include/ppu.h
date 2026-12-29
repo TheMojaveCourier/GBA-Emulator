@@ -7,6 +7,7 @@
 #include <iostream>
 
 class DebugTracer;
+class StateStream;
 
 // GBA display dimensions
 #define GBA_SCREEN_WIDTH 240
@@ -54,6 +55,7 @@ public:
     const uint32_t* get_pixel_buffer() const;
     bool is_frame_ready() const;
     void frame_rendered();
+    void serialize(StateStream& state);  // the picture itself is redrawn, not kept
     void toggle_debug_mode() { 
         debug_enabled = !debug_enabled; 
         std::cout << "[PPU] Debug mode " << (debug_enabled ? "enabled" : "disabled") << std::endl;

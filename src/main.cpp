@@ -8,6 +8,8 @@
 #include "audio.h"
 #include "debug.h"
 #include "file_dialog.h"
+#include "rewind.h"
+#include "savestate.h"
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -68,9 +70,11 @@ struct Game {
     CPU cpu{memory};
     PPU ppu{memory};
     DebugTracer tracer;
+    fs::path path;     // of the ROM; savestates go beside it
+    uint64_t romHash;  // so that another game's state is not loaded
 
     Game(const std::vector<uint8_t>& rom, const fs::path& path, const Options& options)
-        : tracer(cpu, &memory, options.level) {
+        : tracer(cpu, &memory, options.level), path(path), romHash(hashRom(rom)) {
         memory.debugLogVRAM(true);
         memory.loadRom(rom);
         memory.save().open(path);
@@ -102,6 +106,23 @@ struct Game {
 
         cpu.reset();
     }
+
+    // Runs until the next frame is drawn; false if the CPU crashed
+    bool runFrame() {
+        while (!ppu.is_frame_ready() && !cpu.hasCrashed()) {
+            int cycles_ran = cpu.step();
+            ppu.step(cycles_ran);
+            memory.tickTimers(cycles_ran);
+            memory.sound().step(cycles_ran);
+        }
+        ppu.frame_rendered();
+        return !cpu.hasCrashed();
+    }
+
+    void capture(std::vector<uint8_t>& state) { captureState(state, cpu, memory, ppu); }
+    bool restore(const std::vector<uint8_t>& state, bool restoreSave) {
+        return restoreState(state, cpu, memory, ppu, restoreSave);
+    }
 };
 
 int main(int argc, char* argv[]) {
@@ -109,28 +130,77 @@ int main(int argc, char* argv[]) {
         const Options options = parseArguments(argc, argv);
 
         Display display;
+        EmulationState& emulation = display.emulation;
         Input input;
         ControlsWindow controls(input);
         Audio audio(APU::SAMPLE_RATE);
         FileDialog dialog;
         std::unique_ptr<Game> game;
         fs::path lastRom;  // where Load ROM starts
+        Rewind rewind;     // the last seconds of the game
+        std::vector<uint8_t> state;
 
+        const auto unload = [&] {
+            game.reset();  // writes the save
+            rewind.clear();
+            emulation.loaded = emulation.paused = emulation.fastForward = emulation.rewind = false;
+            display.update(nullptr);
+        };
         const auto load = [&](const fs::path& path) {
             try {
                 const std::vector<uint8_t> rom = loadROM(path);
-                game.reset();  // writes the old save, which the new game may read
+                unload();  // writes the old save, which the new game may read
                 game = std::make_unique<Game>(rom, path, options);
+                emulation.loaded = true;
                 std::error_code error;
                 lastRom = fs::absolute(path, error);
             } catch (const std::exception& e) {
                 display.showError(e.what());
             }
-            if (!game) display.update(nullptr);
+        };
+        // Draws the picture that follows a state, without moving past it
+        const auto show = [&](const std::vector<uint8_t>& from) {
+            game->restore(from, true);
+            game->runFrame();
+            display.update(game->ppu.get_pixel_buffer());
+            game->restore(from, true);
+            game->memory.sound().samples.clear();
+        };
+        const auto saveState = [&] {
+            game->capture(state);
+            const std::string error = writeStateFile(statePath(game->path, emulation.slot), game->romHash, state);
+            if (error.empty()) display.notify("Saved state " + std::to_string(emulation.slot));
+            else display.showError(error);
+        };
+        const auto loadState = [&] {
+            const fs::path file = statePath(game->path, emulation.slot);
+            std::error_code error;
+            if (!fs::exists(file, error)) {
+                display.notify("State slot " + std::to_string(emulation.slot) + " is empty");
+                return;
+            }
+            const std::string problem = readStateFile(file, game->romHash, state);
+            if (!problem.empty()) {
+                display.showError(problem);
+                return;
+            }
+            std::vector<uint8_t> before;
+            game->capture(before);
+            // The battery save is left as it is, as in mGBA
+            if (!game->restore(state, false)) {
+                game->restore(before, true);
+                display.showError(file.filename().u8string() + " is damaged");
+                return;
+            }
+            game->capture(state);
+            show(state);
+            display.notify("Loaded state " + std::to_string(emulation.slot));
         };
         if (!options.rom.empty()) load(options.rom);
         
         int frames = 0;
+        uint32_t lastPresent = 0;        // when fast forward last drew, in SDL ticks
+        bool restoreFullscreen = false;  // left while the file window is open
         while (!display.should_close()) {
             SDL_Event event;
             while (SDL_PollEvent(&event)) {
@@ -138,16 +208,38 @@ int main(int argc, char* argv[]) {
                 if (!controls.handleEvent(event)) display.handleEvent(event);
             }
 
-            if (display.checkLoadRequest() && !dialog.isOpen()) {
+            if (display.take(Request::LoadRom) && !dialog.isOpen()) {
+#ifndef _WIN32
+                // zenity and kdialog could open behind a fullscreen window
+                if (display.isFullscreen()) {
+                    display.setFullscreen(false);
+                    restoreFullscreen = true;
+                }
+#endif
                 display.present();  // closes the menu before the dialog covers it
                 const std::string error = dialog.open(display.handle(), lastRom);
                 if (!error.empty()) display.showError(error);
             }
             if (const auto chosen = dialog.poll()) load(*chosen);
-            if (display.checkControlsRequest()) {
+            if (restoreFullscreen && !dialog.isOpen()) {
+                display.setFullscreen(true);
+                restoreFullscreen = false;
+            }
+            if (display.take(Request::Controls)) {
                 const std::string error = controls.open(display.handle());
                 if (!error.empty()) display.showError(error);
             }
+            if (display.take(Request::Stop) && game) unload();
+            if (display.take(Request::NextSlot) && game) {
+                emulation.slot = emulation.slot % 9 + 1;
+                std::error_code error;
+                const bool used = fs::exists(statePath(game->path, emulation.slot), error);
+                display.notify("State slot " + std::to_string(emulation.slot) + (used ? "" : " (empty)"));
+            }
+            if (display.take(Request::SaveState) && game) saveState();
+            if (display.take(Request::LoadState) && game) loadState();
+            emulation.fastForwardKey = input.keyNames(FAST_FORWARD);
+            emulation.rewindKey = input.keyNames(REWIND);
 
             // Paused until a ROM is loaded, while one is being chosen and while
             // the controls are being changed
@@ -157,48 +249,59 @@ int main(int argc, char* argv[]) {
                 SDL_Delay(16);
                 continue;
             }
-            Memory& memory = game->memory;
-            CPU& cpu = game->cpu;
-            PPU& ppu = game->ppu;
 
-            memory.setIO16(0x130, 0x03FF & ~input.pressed());  // KEYINPUT: 0 = held
+            const uint16_t held = input.pressed();
+            if (emulation.rewind || (held & (1 << REWIND))) {
+                // The save file keeps what it had before rewinding
+                game->memory.save().flush();
+                emulation.paused = false;
+                if (rewind.stepBack()) {
+                    show(rewind.newest());
+                    game->memory.save().discardChanges();
+                } else {
+                    emulation.rewind = false;  // nothing older
+                }
+                display.present(true);
+                audio.waitForNextFrame();
+                continue;
+            }
+            if (emulation.paused) {
+                display.present();
+                SDL_Delay(16);
+                continue;
+            }
+
+            Memory& memory = game->memory;
+            PPU& ppu = game->ppu;
+            memory.setIO16(0x130, 0x03FF & ~held);  // KEYINPUT: 0 = held
             
             // Check if debug toggle was requested
             if (display.checkDebugToggle()) {
                 ppu.toggle_debug_mode();
             }
             
-            while (!ppu.is_frame_ready() && !cpu.hasCrashed()) {
-                int cycles_ran = cpu.step();
-                ppu.step(cycles_ran);
-                memory.tickTimers(cycles_ran);
-                memory.sound().step(cycles_ran);
-            }
-            if (cpu.hasCrashed()) {
+            if (!game->runFrame()) {
                 std::cerr << "[MAIN] CPU crashed; stopping emulation loop.\n";
-                game.reset();
-                display.update(nullptr);
+                unload();
+                display.setFullscreen(false);
                 display.showError("The game crashed and was closed.");
                 continue;
             }
-            
-            /*
-            while (!ppu.is_frame_ready()) {
-                int cycles_ran = cpu.step();
-                ppu.step(cycles_ran);
-                memory.tickTimers(cycles_ran);
-            }
-
-            if (level >= DebugTracer::MINIMAL) {
-                std::cout << "[MAIN] Updating display with new frame" << std::endl;
-            }*/
-            
+            game->capture(state);
+            rewind.push(state);
             display.update(ppu.get_pixel_buffer());
-            display.present();
-            ppu.frame_rendered();
-            
-            // Playing the frame's sound also holds the emulator at 59.73 fps
-            audio.play(memory.sound().samples);
+
+            if (emulation.fastForward || (held & (1 << FAST_FORWARD))) {
+                // As fast as possible: no sound, and drawn at most every 16 ms
+                if (SDL_GetTicks() - lastPresent >= 16) {
+                    lastPresent = SDL_GetTicks();
+                    display.present(true);
+                }
+            } else {
+                display.present(true);
+                // Playing the frame's sound also holds the emulator at 59.73 fps
+                audio.play(memory.sound().samples);
+            }
             memory.sound().samples.clear();
             
             // Once a second, so a crash loses little (quitting saves too)

@@ -1,4 +1,5 @@
 #include "apu.h"
+#include "state.h"
 #include <algorithm>
 
 namespace {
@@ -15,6 +16,12 @@ constexpr uint32_t CONTROL[4]   = {0x65, 0x6D, 0x75, 0x7D};
 constexpr uint8_t DUTY[4] = {0x01, 0x81, 0x87, 0x7E};
 
 }  // namespace
+
+void APU::serialize(StateStream& state) {
+    for (Channel& c : channels) state.values(c.on, c.high, c.length, c.volume, c.envelopeTimer, c.cycles, c.position);
+    for (Fifo& f : fifos) state.values(f.data, f.first, f.size, f.sample);
+    state.values(waveRam, sweepFrequency, sweepTimer, sweepEnabled, sampleCycles, sequencerSamples, sequencerStep);
+}
 
 void APU::write(uint32_t offset, uint8_t value) {
     // While the master switch is off, the PSG registers stay zero

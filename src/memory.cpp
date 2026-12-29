@@ -1,5 +1,6 @@
 #include "memory.h"
 #include "debug.h"
+#include "state.h"
 #include <iostream>
 #include <stdexcept>
 #include <iomanip>
@@ -49,6 +50,15 @@ Memory::Memory()
         setIO16(offset, 0x0100);
     }
     setIO16(0x088, 0x0200);  // and the sound bias at its middle level
+}
+
+void Memory::serialize(StateStream& state, bool restoreSave) {
+    for (auto* region : {&wramOnboard, &wramOnChip, &ioRegisters, &paletteRam, &vram, &oam}) {
+        state.bytes(region->data(), region->size());
+    }
+    state.values(biosLatch, affineWrites, timer_reload, timer_cycles, dma);
+    apu.serialize(state);
+    saveMemory.serialize(state, restoreSave);
 }
 
 uint8_t* Memory::ramAt(uint32_t address) {

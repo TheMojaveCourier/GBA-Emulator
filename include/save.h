@@ -6,6 +6,8 @@
 #include <filesystem>
 #include <vector>
 
+class StateStream;
+
 // The cartridge's save memory, as described in GBATEK, "GBA Cart Backup":
 // SRAM or Flash on an 8-bit bus at 0x0E000000, or a serial EEPROM in the
 // third ROM mirror, at 0x0D000000.
@@ -27,6 +29,10 @@ public:
 
     void flush();  // writes the file if the game changed the save
     ~SaveMemory() { flush(); }
+
+    // The chip's state; its contents are only read back if restoreData is set
+    void serialize(StateStream& state, bool restoreData);
+    void discardChanges() { dirty = false; }  // keep the file as it is (rewind)
 
 private:
     enum class Chip { None, Sram, Flash, Eeprom };

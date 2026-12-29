@@ -12,6 +12,11 @@ namespace {
 // Further than a button press needs, so that brushing a stick does not bind it
 const int CAPTURE_THRESHOLD = 0x6000;
 
+// Keys the emulator uses itself
+bool isHotkey(SDL_Scancode key) {
+    return key == SDL_SCANCODE_F1 || key == SDL_SCANCODE_F5 || key == SDL_SCANCODE_F9 || key == SDL_SCANCODE_F11;
+}
+
 // The window an event belongs to; 0 for those of no window (controllers, quit...)
 Uint32 windowOf(const SDL_Event& event) {
     switch (event.type) {
@@ -37,9 +42,11 @@ std::string ControlsWindow::open(SDL_Window* parent) {
     const ImGuiStyle style = ImGui::GetStyle();  // the main window's, with its screen scaling
     const float scale = style.FontScaleDpi;
     const int display = std::max(0, SDL_GetWindowDisplayIndex(parent));
+    Uint32 flags = SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE;
+    // Otherwise it can open behind a fullscreen game
+    if (SDL_GetWindowFlags(parent) & SDL_WINDOW_FULLSCREEN) flags |= SDL_WINDOW_ALWAYS_ON_TOP;
     window = SDL_CreateWindow("Controls", SDL_WINDOWPOS_CENTERED_DISPLAY(display),
-                              SDL_WINDOWPOS_CENTERED_DISPLAY(display), int(480 * scale), int(380 * scale),
-                              SDL_WINDOW_SHOWN | SDL_WINDOW_RESIZABLE);
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(display), int(480 * scale), int(440 * scale), flags);
     if (window) renderer = SDL_CreateRenderer(window, -1, 0);
     if (!renderer) {
         const std::string error = std::string("Cannot open the Controls window: ") + SDL_GetError();
@@ -85,7 +92,7 @@ bool ControlsWindow::capture(const SDL_Event& event) {
             const SDL_Scancode key = event.key.keysym.scancode;
             if (key == SDL_SCANCODE_ESCAPE) {
                 waiting = -1;
-            } else if (!waiting_pad) {
+            } else if (!waiting_pad && !isHotkey(key)) {
                 input.bindKey(waiting, key);
                 waiting = -1;
             }
@@ -160,11 +167,12 @@ void ControlsWindow::draw() {
     ImGui::TextWrapped("Controller: %s", names.empty() ? "none connected" : names.c_str());
 
     if (ImGui::BeginTable("bindings", 3, ImGuiTableFlags_BordersInnerH)) {
-        ImGui::TableSetupColumn("GBA", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("Button", ImGuiTableColumnFlags_WidthFixed);
         ImGui::TableSetupColumn("Keyboard");
         ImGui::TableSetupColumn("Controller");
         ImGui::TableHeadersRow();
-        for (int button : {GBA_UP, GBA_DOWN, GBA_LEFT, GBA_RIGHT, GBA_A, GBA_B, GBA_L, GBA_R, GBA_START, GBA_SELECT}) {
+        for (int button : {GBA_UP, GBA_DOWN, GBA_LEFT, GBA_RIGHT, GBA_A, GBA_B, GBA_L, GBA_R, GBA_START, GBA_SELECT,
+                           FAST_FORWARD, REWIND}) {
             ImGui::PushID(button);
             ImGui::TableNextRow();
             ImGui::TableNextColumn();

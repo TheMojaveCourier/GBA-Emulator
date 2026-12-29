@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <vector>
 
+class StateStream;
+
 // Sound: the four Game Boy style (PSG) channels and the two DMA sample FIFOs,
 // as described in GBATEK, "GBA Sound Controller"
 class APU {
@@ -20,6 +22,7 @@ public:
     // Timer 0 or 1 overflowed: plays the next byte of the FIFOs it drives.
     // Returns the FIFOs that want more data (bit 0 = A, bit 1 = B).
     int timerOverflow(int timer);
+    void serialize(StateStream& state);
 
     std::vector<int16_t> samples;  // interleaved left/right, cleared by the caller
 

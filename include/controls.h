@@ -29,7 +29,7 @@ private:
     SDL_Window* window = nullptr;
     SDL_Renderer* renderer = nullptr;
     ImGuiContext* context = nullptr;  // its own menus, apart from the main window's
-    int waiting = -1;                 // GBA button waiting for a new input, or -1
+    int waiting = -1;                 // button waiting for a new input, or -1
     bool waiting_pad = false;         // for a controller input rather than a key
     bool close_requested = false;
 };
