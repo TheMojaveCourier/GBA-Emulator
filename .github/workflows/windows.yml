@@ -41,8 +41,8 @@ jobs:
         shell: pwsh
         run: |
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          # A ROM that only loops (ARM "b .")
-          [IO.File]::WriteAllBytes("$PWD\smoke.gba", [byte[]](0xFE, 0xFF, 0xFF, 0xEA))
+          # A ROM that only loops: "b 0x08000004", then "b ." there
+          [IO.File]::WriteAllBytes("$PWD\smoke.gba", [byte[]](0xFF, 0xFF, 0xFF, 0xEA, 0xFE, 0xFF, 0xFF, 0xEA))
           $p = Start-Process .\gba_emulator.exe -ArgumentList smoke.gba, --log-file=smoke.log -PassThru
           Start-Sleep 5
           if ($p.HasExited -or -not (Test-Path smoke.log)) { throw "gba_emulator.exe did not run the ROM" }
