@@ -1,6 +1,6 @@
 # GBA-Emulator
 ## W.I.P. Can run ROMS with sound, keyboard and controller input, and savestates
-It can now run regular gba roms. It requires a `.gba` rom to function. SDL2 and a C++17 compiler are required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba`, `shades.gba`, `sram.gba`, `flash64.gba`, `flash128.gba` and `none.gba` ROMs from the jsmolka/gba-tests repo pass.
+It can now run commercial gba roms properly. It requires a `.gba` rom to function. SDL2 and a C++17 compiler are required to build. The `arm.gba`, `thumb.gba`, `memory.gba`, `bios.gba`, `hello.gba`, `stripes.gba`, `shades.gba`, `sram.gba`, `flash64.gba`, `flash128.gba` and `none.gba` ROMs from the jsmolka/gba-tests repo all pass. The `nes.gba` rom will result in a crash.
 
 Interrupts, DMA, timers and the BIOS functions (`SWI`) are emulated, so no BIOS file is needed.
 
@@ -49,9 +49,7 @@ The defaults:
 | Fast forward | `Tab` | none |
 | Rewind | `` ` `` | none |
 
-`F1`, `F5`, `F9` and `F11` cannot be bound.
-
-Keys follow their positions on a QWERTY keyboard, so the keyboard language does not matter. The controller defaults are mGBA's. Keyboard and controller work at the same time. The keypad interrupt is not emulated.
+Keys follow their positions on a QWERTY keyboard, so the keyboard language does not matter. Keyboard and controller work at the same time. The keypad interrupt is not emulated.
 
 ### Controllers
 Any controller that SDL recognises works, plugged in before or while the emulator runs. For Xbox Series X|S:
@@ -59,7 +57,7 @@ Any controller that SDL recognises works, plugged in before or while the emulato
 * Linux: USB and Bluetooth use the kernel's own drivers. The Xbox Wireless Adapter needs the third-party [xone](https://github.com/dlundqvist/xone) driver.
 
 ## To compile simply use the make file
-The menus use [Dear ImGui](https://github.com/ocornut/imgui), included in `third_party/imgui`.
+The menus use [Dear ImGui](https://github.com/ocornut/imgui) by ocornut, included in `third_party/imgui`.
 
 ### Linux
 Install the tools (Fedora, or Ubuntu/Debian):
