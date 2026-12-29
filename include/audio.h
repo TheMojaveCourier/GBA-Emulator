@@ -12,12 +12,11 @@ public:
     ~Audio();
     // Queues one frame of interleaved stereo and waits until it is time for the next
     void play(const std::vector<int16_t>& samples);
+    void waitForNextFrame();  // the same wait, for frames without sound (rewind)
 
 private:
     uint32_t device = 0;     // SDL audio device, 0 if there is none
-    uint64_t nextFrame = 0;  // used to pace the frames without a device
-
-    void waitForNextFrame();
+    uint64_t nextFrame = 0;  // used to pace the frames by the clock
 };
 
 #endif // AUDIO_H

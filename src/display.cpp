@@ -15,6 +15,10 @@ Display::Display() : quit(false) {
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         throw std::runtime_error("SDL could not initialize! SDL_Error: " + std::string(SDL_GetError()));
     }
+    // The keyboard still works without controllers
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) < 0) {
+        std::cerr << "Controllers unavailable: " << SDL_GetError() << std::endl;
+    }
 
     float scale = 1.0f;
 #ifdef _WIN32
@@ -86,18 +90,26 @@ void Display::update(const uint32_t* pixel_buffer) {
     SDL_UpdateTexture(texture, nullptr, pixel_buffer, SCREEN_WIDTH * sizeof(uint32_t));
 }
 
-void Display::present() {
+void Display::present(bool playing) {
     ImGui_ImplSDLRenderer2_NewFrame();
     ImGui_ImplSDL2_NewFrame();
     ImGui::NewFrame();
 
-    const float menuHeight = ImGui::GetFrameHeight();
-    if (ImGui::BeginMainMenuBar()) {
-        if (ImGui::BeginMenu("File")) {
-            if (ImGui::MenuItem("Load ROM...", "Ctrl+O")) load_requested = true;
-            ImGui::EndMenu();
-        }
-        ImGui::EndMainMenuBar();
+    const bool fullscreen = isFullscreen();
+    const bool show_menu = !fullscreen || !playing || SDL_GetTicks() - mouse_time < 2000 ||
+                           ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel);
+    // In fullscreen the menu lies over the picture instead of pushing it down
+    const float menuHeight = fullscreen ? 0 : ImGui::GetFrameHeight();
+    if (show_menu) drawMenu();
+    else ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    if (!notice.empty() && SDL_GetTicks() - notice_time < 2000) {
+        const ImVec2 size = ImGui::CalcTextSize(notice.c_str());
+        const float pad = ImGui::GetStyle().FramePadding.x;
+        const ImVec2 at(2 * pad, ImGui::GetIO().DisplaySize.y - size.y - 2 * pad);
+        ImDrawList* draw = ImGui::GetForegroundDrawList();
+        draw->AddRectFilled(ImVec2(at.x - pad, at.y - pad), ImVec2(at.x + size.x + pad, at.y + size.y + pad),
+                            IM_COL32(0, 0, 0, 200));
+        draw->AddText(at, IM_COL32_WHITE, notice.c_str());
     }
     ImGui::Render();
 
@@ -118,67 +130,90 @@ void Display::present() {
     SDL_RenderPresent(renderer);
 }
 
+void Display::drawMenu() {
+    if (!ImGui::BeginMainMenuBar()) return;
+    if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("Load ROM...", "Ctrl+O")) request(Request::LoadRom);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Exit")) quit = true;
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Emulation")) {
+        ImGui::BeginDisabled(!emulation.loaded);
+        ImGui::MenuItem("Pause", "Ctrl+P", &emulation.paused);
+        const auto hold = [](const std::string& key) { return key.empty() ? key : "Hold " + key; };
+        ImGui::MenuItem("Fast forward", hold(emulation.fastForwardKey).c_str(), &emulation.fastForward);
+        ImGui::MenuItem("Rewind", hold(emulation.rewindKey).c_str(), &emulation.rewind);
+        if (ImGui::MenuItem("Stop", "Ctrl+W")) request(Request::Stop);
+        ImGui::Separator();
+        if (ImGui::MenuItem("Save state", "F5")) request(Request::SaveState);
+        if (ImGui::MenuItem("Load state", "F9")) request(Request::LoadState);
+        if (ImGui::BeginMenu("State slot (F1)")) {
+            for (int slot = 1; slot <= 9; slot++) {
+                const std::string label = "Slot " + std::to_string(slot);
+                if (ImGui::MenuItem(label.c_str(), nullptr, emulation.slot == slot)) emulation.slot = slot;
+            }
+            ImGui::EndMenu();
+        }
+        ImGui::EndDisabled();
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Settings")) {
+        if (ImGui::MenuItem("Controls...")) request(Request::Controls);
+        if (ImGui::MenuItem("Fullscreen", "F11", isFullscreen())) setFullscreen(!isFullscreen());
+        ImGui::EndMenu();
+    }
+    ImGui::EndMainMenuBar();
+}
+
+void Display::notify(const std::string& message) {
+    notice = message;
+    notice_time = SDL_GetTicks();
+}
+
+bool Display::isFullscreen() const {
+    return SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN;
+}
+
+void Display::setFullscreen(bool on) {
+    // Desktop fullscreen: the screen keeps its resolution, the picture is scaled
+    if (SDL_SetWindowFullscreen(window, on ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0) < 0) {
+        std::cerr << "Cannot change fullscreen: " << SDL_GetError() << std::endl;
+    }
+}
+
 void Display::showError(const std::string& message) const {
     std::cerr << message << std::endl;
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GBA Emulator", message.c_str(), window);
 }
 
-void Display::handle_events() {
-    SDL_Event e;
-    static bool alt_pressed = false;
-    
-    while (SDL_PollEvent(&e) != 0) {
-        ImGui_ImplSDL2_ProcessEvent(&e);
-        if (e.type == SDL_QUIT) {
-            quit = true;
-        }
-        else if (e.type == SDL_KEYDOWN) {
-            if (e.key.keysym.scancode == SDL_SCANCODE_O && (e.key.keysym.mod & KMOD_CTRL) && !e.key.repeat) {
-                load_requested = true;
-            }
-            // Track Alt key state
-            if (e.key.keysym.sym == SDLK_LALT || e.key.keysym.sym == SDLK_RALT) {
-                alt_pressed = true;
-            }
-            // Check for R key when Alt is pressed
-            else if (alt_pressed && e.key.keysym.sym == SDLK_r) {
-                debug_toggle_requested = true;
-            }
-        }
-        else if (e.type == SDL_KEYUP) {
-            // Release Alt key state
-            if (e.key.keysym.sym == SDLK_LALT || e.key.keysym.sym == SDLK_RALT) {
-                alt_pressed = false;
-            }
-        }
+void Display::handleEvent(const SDL_Event& e) {
+    ImGui_ImplSDL2_ProcessEvent(&e);
+    const Uint32 id = SDL_GetWindowID(window);
+    if (e.type == SDL_QUIT) {
+        quit = true;
     }
-}
-
-uint16_t Display::pressed_keys() const {
-    // Scancodes are physical key positions, so the keyboard language does not matter
-    static const struct { SDL_Scancode key; uint16_t button; } bindings[] = {
-        {SDL_SCANCODE_Z,        0x001},  // A
-        {SDL_SCANCODE_X,        0x002},  // B
-        {SDL_SCANCODE_LSHIFT,   0x004},  // Select
-        {SDL_SCANCODE_RSHIFT,   0x004},
-        {SDL_SCANCODE_RETURN,   0x008},  // Start
-        {SDL_SCANCODE_KP_ENTER, 0x008},
-        {SDL_SCANCODE_RIGHT,    0x010},
-        {SDL_SCANCODE_LEFT,     0x020},
-        {SDL_SCANCODE_UP,       0x040},
-        {SDL_SCANCODE_DOWN,     0x080},
-        {SDL_SCANCODE_D,        0x100},  // R
-        {SDL_SCANCODE_A,        0x200},  // L
-    };
-    const Uint8* state = SDL_GetKeyboardState(nullptr);
-    uint16_t pressed = 0;
-    for (const auto& binding : bindings) {
-        if (state[binding.key]) pressed |= binding.button;
+    // With the Controls window also open, closing this one sends no SDL_QUIT
+    else if (e.type == SDL_WINDOWEVENT && e.window.windowID == id && e.window.event == SDL_WINDOWEVENT_CLOSE) {
+        quit = true;
     }
-    // A real D-pad cannot hold opposite directions; like mGBA, report neither
-    if ((pressed & 0x030) == 0x030) pressed &= ~0x030;
-    if ((pressed & 0x0C0) == 0x0C0) pressed &= ~0x0C0;
-    return pressed;
+    else if ((e.type == SDL_MOUSEMOTION && e.motion.windowID == id) ||
+             (e.type == SDL_MOUSEBUTTONDOWN && e.button.windowID == id)) {
+        mouse_time = SDL_GetTicks();
+    }
+    else if (e.type == SDL_KEYDOWN && e.key.windowID == id && !e.key.repeat) {
+        const SDL_Scancode key = e.key.keysym.scancode;
+        const bool ctrl = e.key.keysym.mod & KMOD_CTRL;
+        if (ctrl && key == SDL_SCANCODE_O) request(Request::LoadRom);
+        else if (ctrl && key == SDL_SCANCODE_P) emulation.paused = emulation.loaded && !emulation.paused;
+        else if (ctrl && key == SDL_SCANCODE_W) request(Request::Stop);
+        else if (key == SDL_SCANCODE_F1) request(Request::NextSlot);
+        else if (key == SDL_SCANCODE_F5) request(Request::SaveState);
+        else if (key == SDL_SCANCODE_F9) request(Request::LoadState);
+        else if (key == SDL_SCANCODE_F11) setFullscreen(!isFullscreen());
+        else if (key == SDL_SCANCODE_ESCAPE) setFullscreen(false);
+        else if (e.key.keysym.sym == SDLK_r && (e.key.keysym.mod & KMOD_ALT)) debug_toggle_requested = true;
+    }
 }
 
 bool Display::should_close() const {

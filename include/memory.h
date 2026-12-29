@@ -36,6 +36,7 @@ constexpr int DMA_SPECIAL = 3;  // sound FIFO refills on DMA 1 and 2
 
 // Forward declaration instead of including cpu.h
 class CPU;
+class StateStream;
 
 class Memory {
 public:
@@ -59,6 +60,8 @@ public:
     void raiseInterrupt(uint16_t mask);
     APU& sound() { return apu; }
     SaveMemory& save() { return saveMemory; }
+    // RAM, registers, sound and save chip, for savestates and rewind
+    void serialize(StateStream& state, bool restoreSave);
 
     // Affine reference points written since the last call, so the PPU can
     // reload them. Bits 0-3 are BG2X, BG2Y, BG3X, BG3Y.

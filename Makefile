@@ -21,7 +21,11 @@ SOURCES = \
     $(SRCDIR)/cpu.cpp \
     $(SRCDIR)/bios.cpp \
     $(SRCDIR)/ppu.cpp \
+    $(SRCDIR)/savestate.cpp \
+    $(SRCDIR)/rewind.cpp \
     $(SRCDIR)/display.cpp \
+    $(SRCDIR)/input.cpp \
+    $(SRCDIR)/controls.cpp \
     $(SRCDIR)/file_dialog.cpp \
     $(SRCDIR)/audio.cpp \
     $(SRCDIR)/main.cpp

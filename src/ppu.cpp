@@ -1,5 +1,6 @@
 #include "ppu.h"
 #include "debug.h"
+#include "state.h"
 #include <algorithm>
 #include <iostream>
 #include <cstring>
@@ -78,6 +79,10 @@ void PPU::step(int cycles) {
         in_hblank = false;
         next_scanline();
     }
+}
+
+void PPU::serialize(StateStream& state) {
+    state.values(cycle_count, current_scanline, in_hblank, frame_ready_flag, affine_ref);
 }
 
 void PPU::start_hblank() {

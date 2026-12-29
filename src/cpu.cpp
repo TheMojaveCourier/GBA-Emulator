@@ -1,5 +1,6 @@
 #include "cpu.h"
 #include "debug.h" 
+#include "state.h"
 #include <iostream>
 #include <iomanip>
 #include <stdexcept>
@@ -55,6 +56,11 @@ void CPU::reset() {
     halted = false;
     crashed = false;
     intrWaitAddress = 0;
+}
+
+void CPU::serialize(StateStream& state) {
+    state.values(r, fiqHigh, pc, bankedSp, bankedLr, bankedSpsr, cpsr, halted, intrWaitAddress);
+    if (state.reading()) crashed = false;
 }
 
 int CPU::bankOf(uint32_t mode) {

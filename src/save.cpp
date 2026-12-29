@@ -1,4 +1,5 @@
 #include "save.h"
+#include "state.h"
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
@@ -137,6 +138,18 @@ uint16_t SaveMemory::readEepromBit() {
     if (--readBits >= 64) return 0;
     const int i = 63 - readBits;
     return (data[readBlock * 8 + i / 8] >> (7 - i % 8)) & 1;
+}
+
+void SaveMemory::serialize(StateStream& state, bool restoreData) {
+    state.values(unlockStep, command, bank, readBlock, readBits);
+    if (!state.reading() || restoreData) {
+        state.sized(data);
+    } else {
+        std::vector<uint8_t> skipped;
+        state.sized(skipped);
+    }
+    // An 8K EEPROM's state loaded before the game has made the chip grow to 8K
+    if (state.reading() && readBlock * 8 + 8 > data.size()) readBits = 0;
 }
 
 void SaveMemory::flush() {
