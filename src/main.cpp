@@ -3,6 +3,8 @@
 #include "cpu.h"
 #include "ppu.h"
 #include "display.h"
+#include "input.h"
+#include "controls.h"
 #include "audio.h"
 #include "debug.h"
 #include "file_dialog.h"
@@ -107,6 +109,8 @@ int main(int argc, char* argv[]) {
         const Options options = parseArguments(argc, argv);
 
         Display display;
+        Input input;
+        ControlsWindow controls(input);
         Audio audio(APU::SAMPLE_RATE);
         FileDialog dialog;
         std::unique_ptr<Game> game;
@@ -128,7 +132,11 @@ int main(int argc, char* argv[]) {
         
         int frames = 0;
         while (!display.should_close()) {
-            display.handle_events();
+            SDL_Event event;
+            while (SDL_PollEvent(&event)) {
+                input.handleEvent(event);
+                if (!controls.handleEvent(event)) display.handleEvent(event);
+            }
 
             if (display.checkLoadRequest() && !dialog.isOpen()) {
                 display.present();  // closes the menu before the dialog covers it
@@ -136,10 +144,16 @@ int main(int argc, char* argv[]) {
                 if (!error.empty()) display.showError(error);
             }
             if (const auto chosen = dialog.poll()) load(*chosen);
+            if (display.checkControlsRequest()) {
+                const std::string error = controls.open(display.handle());
+                if (!error.empty()) display.showError(error);
+            }
 
-            // Paused until a ROM is loaded, and while one is being chosen
-            if (!game || dialog.isOpen()) {
+            // Paused until a ROM is loaded, while one is being chosen and while
+            // the controls are being changed
+            if (!game || dialog.isOpen() || controls.isOpen()) {
                 display.present();
+                controls.present();
                 SDL_Delay(16);
                 continue;
             }
@@ -147,7 +161,7 @@ int main(int argc, char* argv[]) {
             CPU& cpu = game->cpu;
             PPU& ppu = game->ppu;
 
-            memory.setIO16(0x130, 0x03FF & ~display.pressed_keys());  // KEYINPUT: 0 = held
+            memory.setIO16(0x130, 0x03FF & ~input.pressed());  // KEYINPUT: 0 = held
             
             // Check if debug toggle was requested
             if (display.checkDebugToggle()) {

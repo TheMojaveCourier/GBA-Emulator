@@ -15,6 +15,10 @@ Display::Display() : quit(false) {
     if (SDL_Init(SDL_INIT_VIDEO) < 0) {
         throw std::runtime_error("SDL could not initialize! SDL_Error: " + std::string(SDL_GetError()));
     }
+    // The keyboard still works without controllers
+    if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) < 0) {
+        std::cerr << "Controllers unavailable: " << SDL_GetError() << std::endl;
+    }
 
     float scale = 1.0f;
 #ifdef _WIN32
@@ -95,6 +99,12 @@ void Display::present() {
     if (ImGui::BeginMainMenuBar()) {
         if (ImGui::BeginMenu("File")) {
             if (ImGui::MenuItem("Load ROM...", "Ctrl+O")) load_requested = true;
+            ImGui::Separator();
+            if (ImGui::MenuItem("Exit")) quit = true;
+            ImGui::EndMenu();
+        }
+        if (ImGui::BeginMenu("Settings")) {
+            if (ImGui::MenuItem("Controls...")) controls_requested = true;
             ImGui::EndMenu();
         }
         ImGui::EndMainMenuBar();
@@ -123,62 +133,24 @@ void Display::showError(const std::string& message) const {
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "GBA Emulator", message.c_str(), window);
 }
 
-void Display::handle_events() {
-    SDL_Event e;
-    static bool alt_pressed = false;
-    
-    while (SDL_PollEvent(&e) != 0) {
-        ImGui_ImplSDL2_ProcessEvent(&e);
-        if (e.type == SDL_QUIT) {
-            quit = true;
+void Display::handleEvent(const SDL_Event& e) {
+    ImGui_ImplSDL2_ProcessEvent(&e);
+    const Uint32 id = SDL_GetWindowID(window);
+    if (e.type == SDL_QUIT) {
+        quit = true;
+    }
+    // With the Controls window also open, closing this one sends no SDL_QUIT
+    else if (e.type == SDL_WINDOWEVENT && e.window.windowID == id && e.window.event == SDL_WINDOWEVENT_CLOSE) {
+        quit = true;
+    }
+    else if (e.type == SDL_KEYDOWN && e.key.windowID == id) {
+        if (e.key.keysym.scancode == SDL_SCANCODE_O && (e.key.keysym.mod & KMOD_CTRL) && !e.key.repeat) {
+            load_requested = true;
         }
-        else if (e.type == SDL_KEYDOWN) {
-            if (e.key.keysym.scancode == SDL_SCANCODE_O && (e.key.keysym.mod & KMOD_CTRL) && !e.key.repeat) {
-                load_requested = true;
-            }
-            // Track Alt key state
-            if (e.key.keysym.sym == SDLK_LALT || e.key.keysym.sym == SDLK_RALT) {
-                alt_pressed = true;
-            }
-            // Check for R key when Alt is pressed
-            else if (alt_pressed && e.key.keysym.sym == SDLK_r) {
-                debug_toggle_requested = true;
-            }
-        }
-        else if (e.type == SDL_KEYUP) {
-            // Release Alt key state
-            if (e.key.keysym.sym == SDLK_LALT || e.key.keysym.sym == SDLK_RALT) {
-                alt_pressed = false;
-            }
+        if (e.key.keysym.sym == SDLK_r && (e.key.keysym.mod & KMOD_ALT)) {
+            debug_toggle_requested = true;
         }
     }
-}
-
-uint16_t Display::pressed_keys() const {
-    // Scancodes are physical key positions, so the keyboard language does not matter
-    static const struct { SDL_Scancode key; uint16_t button; } bindings[] = {
-        {SDL_SCANCODE_Z,        0x001},  // A
-        {SDL_SCANCODE_X,        0x002},  // B
-        {SDL_SCANCODE_LSHIFT,   0x004},  // Select
-        {SDL_SCANCODE_RSHIFT,   0x004},
-        {SDL_SCANCODE_RETURN,   0x008},  // Start
-        {SDL_SCANCODE_KP_ENTER, 0x008},
-        {SDL_SCANCODE_RIGHT,    0x010},
-        {SDL_SCANCODE_LEFT,     0x020},
-        {SDL_SCANCODE_UP,       0x040},
-        {SDL_SCANCODE_DOWN,     0x080},
-        {SDL_SCANCODE_D,        0x100},  // R
-        {SDL_SCANCODE_A,        0x200},  // L
-    };
-    const Uint8* state = SDL_GetKeyboardState(nullptr);
-    uint16_t pressed = 0;
-    for (const auto& binding : bindings) {
-        if (state[binding.key]) pressed |= binding.button;
-    }
-    // A real D-pad cannot hold opposite directions; like mGBA, report neither
-    if ((pressed & 0x030) == 0x030) pressed &= ~0x030;
-    if ((pressed & 0x0C0) == 0x0C0) pressed &= ~0x0C0;
-    return pressed;
 }
 
 bool Display::should_close() const {

@@ -8,6 +8,7 @@
 struct SDL_Window;
 struct SDL_Renderer;
 struct SDL_Texture;
+union SDL_Event;
 
 // The window: a menu bar, with the game's picture scaled to fit below it
 class Display {
@@ -19,9 +20,7 @@ public:
     void update(const uint32_t* pixel_buffer);
     void present();
     bool should_close() const;
-    void handle_events();
-    // GBA buttons held on the keyboard, in KEYINPUT bit order (1 = held)
-    uint16_t pressed_keys() const;
+    void handleEvent(const SDL_Event& event);
     void setDebugEnabled(bool enable) { debugEnabled = enable; }
     bool checkDebugToggle() {
         bool result = debug_toggle_requested;
@@ -34,6 +33,12 @@ public:
         load_requested = false;
         return result;
     }
+    // True once after Settings > Controls...
+    bool checkControlsRequest() {
+        bool result = controls_requested;
+        controls_requested = false;
+        return result;
+    }
     void showError(const std::string& message) const;
     SDL_Window* handle() const { return window; }
 
@@ -44,6 +49,7 @@ private:
     bool quit;
     bool debug_toggle_requested = false;
     bool load_requested = false;
+    bool controls_requested = false;
     bool has_picture = false;
 
     static const int SCREEN_WIDTH = 240;
