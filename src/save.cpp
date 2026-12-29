@@ -33,9 +33,9 @@ void SaveMemory::detect(const std::vector<uint8_t>& rom) {
     }
 }
 
-void SaveMemory::open(const std::string& romPath) {
+void SaveMemory::open(const std::filesystem::path& romPath) {
     if (chip == Chip::None) return;
-    path = std::filesystem::path(romPath).replace_extension(".sav").string();
+    path = std::filesystem::path(romPath).replace_extension(".sav");
 
     std::ifstream file(path, std::ios::binary);
     std::error_code error;
@@ -46,7 +46,7 @@ void SaveMemory::open(const std::string& romPath) {
         if (saved.size() > data.size()) data.resize(saved.size());
         std::copy(saved.begin(), saved.end(), data.begin());
     } else if (std::filesystem::exists(path, error)) {
-        std::cerr << "[SAVE] Cannot read " << path << "; it will not be overwritten" << std::endl;
+        std::cerr << "[SAVE] Cannot read " << path.u8string() << "; it will not be overwritten" << std::endl;
         path.clear();
     }
 }
@@ -143,7 +143,8 @@ void SaveMemory::flush() {
     if (!dirty || path.empty()) return;
 
     // Write beside the old file first, so a crash cannot leave half a save
-    const std::string temporary = path + ".tmp";
+    std::filesystem::path temporary = path;
+    temporary += ".tmp";
     std::ofstream file(temporary, std::ios::binary);
     file.write(reinterpret_cast<const char*>(data.data()), data.size());
     file.close();
@@ -151,7 +152,7 @@ void SaveMemory::flush() {
     std::error_code error;
     if (file) std::filesystem::rename(temporary, path, error);
     if (!file || error) {
-        std::cerr << "[SAVE] Cannot write " << path << std::endl;
+        std::cerr << "[SAVE] Cannot write " << path.u8string() << std::endl;
         return;  // still dirty, so it is tried again
     }
     dirty = false;

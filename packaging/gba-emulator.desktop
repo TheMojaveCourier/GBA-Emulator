@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=GBA Emulator
+Comment=Game Boy Advance emulator
+Exec="@BIN@" %f
+Icon=@ICON@
+Terminal=false
+Categories=Game;Emulator;
+StartupWMClass=gba_emulator

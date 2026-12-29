@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- shoulder buttons, body, screen, D-pad, A and B -->
+  <rect x="24" y="44" width="64" height="32" rx="12" fill="#2f2570"/>
+  <rect x="168" y="44" width="64" height="32" rx="12" fill="#2f2570"/>
+  <rect x="6" y="56" width="244" height="148" rx="46" fill="#5b4bbf" stroke="#2f2570" stroke-width="8"/>
+  <rect x="66" y="74" width="124" height="112" rx="12" fill="#26262e"/>
+  <rect x="76" y="86" width="104" height="72" rx="4" fill="#9fd8a0"/>
+  <path d="M24 122h12v-12h14v12h12v14H50v12H36v-12H24z" fill="#26262e"/>
+  <circle cx="227" cy="116" r="12" fill="#e0475b"/>
+  <circle cx="207" cy="142" r="12" fill="#e0475b"/>
+</svg>

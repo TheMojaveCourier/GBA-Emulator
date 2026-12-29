@@ -1,0 +1,54 @@
+name: Windows build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-sdl2-compat
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Check that only DLLs that come with Windows are needed
+        run: |
+          for dll in $(objdump -p gba_emulator.exe | awk '/DLL Name:/ {print $3}'); do
+            echo "$dll"
+            case "${dll,,}" in api-ms-win-*) continue ;; esac
+            if [ -e "/ucrt64/bin/$dll" ] || [ ! -e "$(cygpath -S)/$dll" ]; then
+              echo "::error::$dll does not come with Windows"
+              exit 1
+            fi
+          done
+      - name: Run a ROM without MSYS2
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          # A ROM that only loops: "b 0x08000004", then "b ." there
+          [IO.File]::WriteAllBytes("$PWD\smoke.gba", [byte[]](0xFF, 0xFF, 0xFF, 0xEA, 0xFE, 0xFF, 0xFF, 0xEA))
+          $p = Start-Process .\gba_emulator.exe -ArgumentList smoke.gba, --log-file=smoke.log -PassThru
+          Start-Sleep 5
+          if ($p.HasExited -or -not (Test-Path smoke.log)) { throw "gba_emulator.exe did not run the ROM" }
+          Stop-Process $p
+      - uses: actions/upload-artifact@v7
+        with:
+          path: gba_emulator.exe
+          archive: false
+          if-no-files-found: error
