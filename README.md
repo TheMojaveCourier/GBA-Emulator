@@ -44,7 +44,7 @@ then build:
 make
 make install
 ```
-`make install` adds the emulator to the applications menu and puts an icon on the desktop; `make uninstall` removes them. The Load ROM window needs `zenity` or `kdialog`.
+`make install` adds the emulator to the applications menu and puts an icon on the desktop; `make uninstall` removes them. GNOME (Fedora's default) shows no desktop icons: open **GBA Emulator** from Activities instead. The Load ROM window needs `zenity` or `kdialog`.
 
 ### Windows 10/11
 Install [MSYS2](https://www.msys2.org), then in its **UCRT64** terminal:
